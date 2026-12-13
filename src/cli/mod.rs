@@ -28,13 +28,13 @@ use tracing::info;
 
 use hyperlight_unikraft::{
     CONTAINER_SCRATCH_HEADROOM_MB, DEFAULT_SCRATCH_MB, Error, Exec, MIB, Mount, RUNTIME_SCRATCH_MB,
-    SNAPSHOT_KEY, SandboxBuilder, cgroup_memory_limit_mb, default_scratch_mb, driver_entry,
-    is_runtime_driver, runtime_scratch_mb, scratch_mb_from, scratch_mb_within,
+    SNAPSHOT_KEY, SandboxBuilder, cgroup_memory_limit_mb, check_vcpus, default_scratch_mb,
+    driver_entry, is_runtime_driver, runtime_scratch_mb, scratch_mb_from, scratch_mb_within,
 };
 
 use crate::{
-    Call, CliResult, PortSpec, base_builder, boot, drive, elapsed_ms, parse_envs, parse_mounts,
-    parse_net_policy, read_resolv_conf, script_exec,
+    Call, CliResult, PortSpec, base_builder, boot_cpus, drive, elapsed_ms, parse_envs,
+    parse_mounts, parse_net_policy, read_resolv_conf, script_exec,
 };
 use manifest::{Manifest, RootfsSource, Workload};
 use rootfs::Fetch;
@@ -126,6 +126,21 @@ pub struct RunArgs {
     /// the rootfs's runtime image is tested with.
     #[arg(long, value_name = "MIB|max")]
     scratch_mb: Option<ScratchArg>,
+
+    /// Number of vCPUs (default 1). More than one needs Linux x86-64 KVM,
+    /// 8 at most, no snapshot, and an explicit SMP guest: a self-contained
+    /// SMP kernel (`--kernel`) or the embedded one (`--smp-cpl0`). `--cpus`
+    /// alone selects neither; hluk never falls back to one vCPU.
+    #[arg(long, value_name = "N")]
+    cpus: Option<u32>,
+
+    /// Boot the SMP guest embedded in this build with the CPL0 syscall ABI
+    /// (Linux ELF guests such as Python). Needs a `smp-embedded-guest` build
+    /// on Linux x86-64, whose build verified the ELF's pinned SHA-256, and
+    /// `--cpus` of 2 or more, which alone does not select it. No cache,
+    /// kernel path or download is used. Fresh boot only: no warm snapshot.
+    #[arg(long, conflicts_with_all = ["kernel", "warm"])]
+    smp_cpl0: bool,
 
     /// Inline code to execute (alternative to a script file).
     #[arg(long, conflicts_with = "script")]
@@ -1139,7 +1154,90 @@ fn host_path(guest: &str, mounts: &[Mount]) -> Option<PathBuf> {
 
 // ── run ──────────────────────────────────────────────────────────
 
+/// The vCPU count a run asks for: `--cpus`, else the manifest's, else one.
+fn requested_cpus(args: &RunArgs, manifest: Option<&Manifest>) -> u32 {
+    args.cpus
+        .or_else(|| manifest.and_then(|m| m.run.cpus))
+        .unwrap_or(1)
+}
+
+/// Refuse what an explicit multi-vCPU run cannot do, before anything is
+/// pulled, built or read: a count this build cannot run, and a warm
+/// snapshot, which restores one vCPU.
+fn check_smp_request(args: &RunArgs, manifest: Option<&Manifest>) -> CliResult<bool> {
+    check_smp_request_with(args, manifest, crate::GUEST_LOG_LEVEL.get().is_some())
+}
+
+/// [`check_smp_request`] given whether the user asked for a guest log level
+/// (`--log-level`, or the `RUST_LOG` that overrides it).  The SMP backend
+/// takes none, so it is refused here rather than at boot after a rootfs or
+/// project may have been pulled or built.
+fn check_smp_request_with(
+    args: &RunArgs,
+    manifest: Option<&Manifest>,
+    log_override: bool,
+) -> CliResult<bool> {
+    let cpus = requested_cpus(args, manifest);
+    check_vcpus(cpus)?;
+    if cpus > 1 && log_override {
+        return Err("--log-level cannot be given to a guest of more than one vCPU".into());
+    }
+    if cpus > 1 && (args.warm || manifest.is_some_and(|m| m.run.warm)) {
+        return Err("warm snapshots restore one vCPU; drop --warm/warm or use one cpu".into());
+    }
+    if !args.smp_cpl0 {
+        return Ok(false);
+    }
+    if cpus < 2 {
+        return Err("--smp-cpl0 needs --cpus of 2 or more".into());
+    }
+    if manifest.is_some_and(|m| m.run.warm) {
+        return Err("--smp-cpl0 boots fresh: drop the manifest's warm".into());
+    }
+    if !cfg!(all(
+        feature = "smp-embedded-guest",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )) {
+        return Err("--smp-cpl0: this build does not embed the SMP guest \
+                    (needs the `smp-embedded-guest` feature on Linux x86-64)"
+            .into());
+    }
+    Ok(true)
+}
+
+/// The builder for `--smp-cpl0`: the guest this build embeds, plus any rootfs.
+fn embedded_smp_cpl0_builder(rootfs: Option<&Path>) -> CliResult<SandboxBuilder> {
+    #[cfg(all(
+        feature = "smp-embedded-guest",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        let b = SandboxBuilder::from_embedded_smp_cpl0();
+        Ok(match rootfs {
+            Some(path) => b.initrd(path),
+            None => b,
+        })
+    }
+    #[cfg(not(all(
+        feature = "smp-embedded-guest",
+        target_os = "linux",
+        target_arch = "x86_64"
+    )))]
+    {
+        let _ = rootfs;
+        Err("--smp-cpl0: this build does not embed the SMP guest".into())
+    }
+}
+
 pub async fn run(args: RunArgs) -> CliResult<()> {
+    // A project's manifest may set the count, so its check waits for it.
+    let mut smp_cpl0 = if args.kernel.is_some() || args.initrd.is_some() || args.runtime.is_some() {
+        check_smp_request(&args, None)?
+    } else {
+        false
+    };
     // Where the guest comes from: a rootfs or kernel named on the command
     // line, a published image by name, or the project in this directory.
     let explicit = args.kernel.is_some() || args.initrd.is_some();
@@ -1155,6 +1253,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
         rootfs = Some(rootfs::ensure_initrd(&registry::runtime_image(runtime), false)?.0);
     } else if !explicit {
         let m = Manifest::load(&Manifest::locate(args.file.as_deref())?)?;
+        smp_cpl0 = check_smp_request(&args, Some(&m))?;
         if args.build {
             run_build(&m, false)?;
         }
@@ -1248,6 +1347,11 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
             .as_ref()
             .map_or(args.runtime.is_some(), |m| m.run.warm)
     };
+
+    // Refused above, before anything was resolved; an implicit warm run
+    // (a runtime image) boots cold at more than one vCPU.
+    let cpus = requested_cpus(&args, manifest.as_ref());
+    let warm = warm && cpus == 1;
 
     // Memory: the flag (`max` is what the container's memory limit
     // leaves), else the manifest's, else the size the runtime image is
@@ -1354,7 +1458,9 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
     let mut builder = match builder {
         Some(b) => b,
         None => {
-            let mut b = if explicit {
+            let mut b = if smp_cpl0 {
+                embedded_smp_cpl0_builder(rootfs.as_deref())?
+            } else if explicit {
                 base_builder(args.kernel.clone(), args.initrd.clone())?
             } else if let Some(path) = &rootfs {
                 SandboxBuilder::from_initrd(path)
@@ -1372,7 +1478,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
             b
         }
     };
-    builder = builder.mounts(mounts);
+    builder = builder.mounts(mounts).vcpus(cpus);
     if args.profile {
         builder = builder.profile(true);
     }
@@ -1401,7 +1507,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
     // what it made of this run's console.
     builder = builder.console_terminal(!saving_warm || !driver);
     let t = Instant::now();
-    let mut sandbox = boot(builder)?;
+    let mut sandbox = boot_cpus(builder, cpus)?;
     info!(elapsed_ms = elapsed_ms(t), restored, "boot");
 
     if let Some(key) = warm_key
@@ -1612,6 +1718,60 @@ pub fn cache(args: CacheArgs) -> CliResult<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(clap::Parser)]
+    struct Wrap {
+        #[command(flatten)]
+        run: RunArgs,
+    }
+
+    fn run_args(args: &[&str]) -> RunArgs {
+        use clap::Parser;
+        Wrap::parse_from(std::iter::once("hluk").chain(args.iter().copied())).run
+    }
+
+    #[test]
+    fn an_explicit_warm_smp_run_is_refused_before_resolution() {
+        let args = run_args(&["--initrd", "/nonexistent", "--warm", "--cpus", "2"]);
+        let err = check_smp_request(&args, None);
+        assert!(err.is_err());
+        assert_eq!(requested_cpus(&args, None), 2);
+        assert_eq!(requested_cpus(&run_args(&["--initrd", "x"]), None), 1);
+        assert!(check_smp_request(&run_args(&["--initrd", "x", "--warm"]), None).is_ok());
+    }
+
+    #[test]
+    fn an_explicit_log_level_is_refused_only_for_more_vcpus() {
+        let one = run_args(&["--initrd", "x"]);
+        assert!(check_smp_request_with(&one, None, true).is_ok());
+        assert!(check_smp_request_with(&one, None, false).is_ok());
+        let two = run_args(&["--initrd", "x", "--cpus", "2"]);
+        let err = check_smp_request_with(&two, None, true)
+            .unwrap_err()
+            .to_string();
+        if check_vcpus(2).is_ok() {
+            assert!(err.contains("--log-level"), "{err}");
+            assert!(check_smp_request_with(&two, None, false).is_ok());
+        }
+    }
+
+    #[test]
+    fn smp_cpl0_is_explicit() {
+        let args = run_args(&["--initrd", "x", "--cpus", "2"]);
+        assert!(!args.smp_cpl0);
+        assert!(!matches!(check_smp_request(&args, None), Ok(true)));
+        let one = run_args(&["--initrd", "x", "--smp-cpl0"]);
+        let err = check_smp_request(&one, None).unwrap_err().to_string();
+        assert!(err.contains("--cpus of 2"), "{err}");
+        if !cfg!(all(
+            feature = "smp-embedded-guest",
+            target_os = "linux",
+            target_arch = "x86_64"
+        )) {
+            let two = run_args(&["--initrd", "x", "--smp-cpl0", "--cpus", "2"]);
+            assert!(check_smp_request(&two, None).is_err());
+        }
+    }
 
     #[test]
     fn a_scratch_value_is_mib_or_max() {

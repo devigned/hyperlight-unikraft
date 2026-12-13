@@ -33,7 +33,45 @@ fn kernel() -> String {
 /// its rootfs is fetched) and so the templates match the binary's release.
 const TEMPLATES: &str = "templates";
 
+// The SMP guest ELF a `smp-embedded-guest` Linux x86-64 build embeds for
+// `--smp-cpl0`: the stripped CPL0 elfloader, pinned by SHA-256 and size.
+// Its bytes come from the local file named by `HLUK_SMP_CPL0_ELF`; see docs/smp.md.
+include!("src/smp_guest_pin.rs");
+
+/// Copy the SMP guest to `$OUT_DIR/smp-cpl0.elf` once its digest and size
+/// match the pin; any other input, or none, stops the build.
+fn embed_smp_cpl0_elf() {
+    println!("cargo:rerun-if-env-changed=HLUK_SMP_CPL0_ELF");
+    let path = std::env::var_os("HLUK_SMP_CPL0_ELF").unwrap_or_else(|| {
+        panic!(
+            "the `smp-embedded-guest` feature embeds the pinned SMP guest ELF \
+             (sha256 {SMP_CPL0_ELF_SHA256}): set HLUK_SMP_CPL0_ELF to that file"
+        )
+    });
+    println!("cargo:rerun-if-changed={}", PathBuf::from(&path).display());
+    let bytes = fs::read(&path)
+        .unwrap_or_else(|e| panic!("HLUK_SMP_CPL0_ELF {}: {e}", PathBuf::from(&path).display()));
+    let got: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        bytes.len() == SMP_CPL0_ELF_SIZE && got == SMP_CPL0_ELF_SHA256,
+        "HLUK_SMP_CPL0_ELF is {} bytes, sha256 {got}; expected {SMP_CPL0_ELF_SIZE} bytes, \
+         sha256 {SMP_CPL0_ELF_SHA256}",
+        bytes.len()
+    );
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("smp-cpl0.elf");
+    fs::write(out, bytes).unwrap();
+}
+
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_SMP_EMBEDDED_GUEST").is_some()
+        && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")
+    {
+        embed_smp_cpl0_elf();
+    }
     let path = kernel();
     println!("cargo:rerun-if-changed={path}");
     println!("cargo:rerun-if-changed=build.rs");

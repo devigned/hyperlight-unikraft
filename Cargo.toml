@@ -42,6 +42,10 @@ fuzzing = []
 # Multi-vCPU execution (`SandboxBuilder::vcpus`, `--cpus`, concurrent `fs_*`
 # and `net_*` handlers, and stopped-machine live move) on Linux x86-64 KVM.
 smp = []
+# `hluk run --smp-cpl0`: embeds the pinned SMP CPL0 guest ELF (`HLUK_SMP_CPL0_ELF`,
+# verified by SHA-256 and size in `build.rs`; see `docs/smp.md`).  Linux x86-64
+# only and off in default builds; `smp` alone requires no external build input.
+smp-embedded-guest = ["smp"]
 
 [dependencies]
 anyhow = "1"
