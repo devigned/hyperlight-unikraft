@@ -1329,6 +1329,91 @@ impl Default for Console {
     }
 }
 
+/// Lets a guest's stdin wait give up.  A counter: each [`cancel`](Self::cancel)
+/// ends the waits in progress, and later reads wait as before; dropping the
+/// owner ends every wait for good.
+#[derive(Clone, Default)]
+pub struct StdinCanceller(Arc<std::sync::atomic::AtomicU64>);
+
+const STDIN_CLOSED: u64 = 1 << 63;
+
+impl StdinCanceller {
+    /// End each `ReadStdin` now waiting on a vCPU: the guest sees end of
+    /// input.  Use it with the interrupt handle's `kill`, which cannot
+    /// reach a host call that is waiting on this process's stdin.
+    pub fn cancel(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The owner's half: raised for good on drop.
+#[derive(Default)]
+struct StdinCancel(StdinCanceller);
+
+impl Drop for StdinCancel {
+    fn drop(&mut self) {
+        (self.0)
+            .0
+            .fetch_or(STDIN_CLOSED, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Read what stdin has, waiting in short slices so a cancel ends the wait
+/// (as EOF) instead of the call holding its vCPU for good.
+///
+/// Supported input: file descriptor 0 is read only by the sandbox.  Another
+/// reader of the same descriptor can take the bytes between the readiness
+/// check and the read, leaving this read blocked until more arrive; the
+/// descriptor's flags are not changed to avoid that.
+#[cfg(unix)]
+fn read_stdin(cancel: &StdinCanceller) -> std::io::Result<Vec<u8>> {
+    read_fd(&std::io::stdin(), cancel, 50_000_000)
+}
+
+#[cfg(unix)]
+fn read_fd(
+    fd: &impl std::os::fd::AsFd,
+    cancel: &StdinCanceller,
+    slice_ns: i64,
+) -> std::io::Result<Vec<u8>> {
+    use rustix::event::{PollFd, PollFlags, Timespec, poll};
+    use std::sync::atomic::Ordering;
+    let slice = Timespec {
+        tv_sec: 0,
+        tv_nsec: slice_ns as _,
+    };
+    let start = cancel.0.load(Ordering::Acquire);
+    loop {
+        let now = cancel.0.load(Ordering::Acquire);
+        if now != start || now & STDIN_CLOSED != 0 {
+            return Ok(Vec::new());
+        }
+        let mut fds = [PollFd::new(fd, PollFlags::IN)];
+        match poll(&mut fds, Some(&slice)) {
+            Ok(0) => continue,
+            Ok(_) => {
+                // The descriptor itself: std's buffered reader could hold
+                // bytes the poll above would never report.
+                let mut data = vec![0u8; 4096];
+                let n = rustix::io::read(fd, &mut data)?;
+                data.truncate(n);
+                return Ok(data);
+            }
+            Err(rustix::io::Errno::INTR) => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn read_stdin(_: &StdinCanceller) -> std::io::Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = vec![0u8; 4096];
+    let n = std::io::stdin().read(&mut data)?;
+    data.truncate(n);
+    Ok(data)
+}
+
 /// Runtime parameters for the guest's host functions.
 ///
 /// Built once during sandbox setup, then used to register identical
@@ -1375,6 +1460,9 @@ pub(crate) struct GuestConfig {
     guest: Mutex<Guest>,
     /// Where this sandbox's time goes (off unless asked for).
     profile: Arc<profile::Profile>,
+    /// Ends a `ReadStdin` wait, which would otherwise hold its vCPU while
+    /// nothing arrives; set when the config is dropped.
+    stdin_cancel: StdinCancel,
     /// The environment's version, sent with every call (see
     /// [`next_env_version`]): new when it changes, and on every restore.
     env_version: std::sync::atomic::AtomicU64,
@@ -1424,6 +1512,7 @@ impl GuestConfig {
             halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
+            stdin_cancel: StdinCancel::default(),
             env_version: std::sync::atomic::AtomicU64::new(next_env_version()),
         }
     }
@@ -1730,17 +1819,13 @@ impl GuestConfig {
         // Bytes, as stdin has them: a read can end inside a character, and
         // what is piped in need not be text.
         let prof = self.profile.clone();
+        let cancel = self.stdin_cancel.0.clone();
         target.register_host_function(
             "ReadStdin",
             move || -> hyperlight_host::Result<Vec<u8>> {
                 let _profile = prof.host("ReadStdin");
-                use std::io::Read;
-                let mut data = vec![0u8; 4096];
-                let n = std::io::stdin()
-                    .read(&mut data)
-                    .map_err(|error| hyperlight_host::new_error!("stdin read failed: {}", error))?;
-                data.truncate(n);
-                Ok(data)
+                read_stdin(&cancel)
+                    .map_err(|error| hyperlight_host::new_error!("stdin read failed: {}", error))
             },
         )?;
 
@@ -3208,6 +3293,18 @@ impl Drop for AsyncDriveDropGuard<'_> {
     }
 }
 
+impl Drop for AppSandbox {
+    /// Releases a `ReadStdin` waiting on a vCPU before the sandbox, which
+    /// is dropped first, has to stop that vCPU.
+    fn drop(&mut self) {
+        self.config
+            .stdin_cancel
+            .0
+            .0
+            .fetch_or(STDIN_CLOSED, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 impl AppSandbox {
     fn check_ready(&self) -> Result<()> {
         if self.sandbox.status().is_unrecoverable() {
@@ -3775,6 +3872,15 @@ impl AppSandbox {
         self.sandbox.interrupt_handle()
     }
 
+    /// A handle that ends a guest's synchronous wait for this process's
+    /// stdin from another thread.  The interrupt handle cannot do that: the
+    /// wait is a host call, which it has no way to observe.  Call
+    /// [`StdinCanceller::cancel`] before or with the interrupt handle's
+    /// `kill`; the guest sees end of input.
+    pub fn stdin_canceller(&self) -> StdinCanceller {
+        self.config.stdin_cancel.0.clone()
+    }
+
     /// Where the host listens for the guest's TCP listener on `port`, the
     /// port the guest bound: under
     /// [`SandboxBuilder::redirect_listeners`], the redirect address and the
@@ -4042,6 +4148,28 @@ mod tests {
             describe_snapshot_tag(&tag),
             format!("{} ({SNAPSHOT_KEY})", env!("CARGO_PKG_VERSION"))
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn stdin_wait_ends_on_cancel_and_later_reads_wait_again() {
+        use std::io::Write;
+        let (rx, mut tx) = std::io::pipe().unwrap();
+        let canceller = StdinCanceller::default();
+        let waiter = {
+            let canceller = canceller.clone();
+            let rx = rx.try_clone().unwrap();
+            std::thread::spawn(move || read_fd(&rx, &canceller, 5_000_000))
+        };
+        std::thread::sleep(Duration::from_millis(30));
+        canceller.cancel();
+        assert_eq!(waiter.join().unwrap().unwrap(), Vec::<u8>::new());
+        // A cancel is not sticky: data arriving afterwards is still read.
+        tx.write_all(b"hi").unwrap();
+        assert_eq!(read_fd(&rx, &canceller, 5_000_000).unwrap(), b"hi");
+        // Dropping the owner ends every wait for good.
+        drop(StdinCancel(canceller.clone()));
+        assert!(read_fd(&rx, &canceller, 5_000_000).unwrap().is_empty());
     }
 
     /// The builder is `Sync` without the function being so: it may hold a
