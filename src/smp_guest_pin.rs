@@ -2,11 +2,11 @@
 // Copyright 2026 The Hyperlight Authors.
 
 // The SMP guest ELF a `smp-embedded-guest` build embeds: the stripped unified
-// CPL0 elfloader (`084f73dc…`, 978,504 bytes).  Shared by build.rs, which
+// CPL0 elfloader (`687bc9ea…`, 978,504 bytes).  Shared by build.rs, which
 // verifies the build input, and the library, which names its stopped-move
 // profile.
 pub const SMP_CPL0_ELF_SHA256: &str =
-    "084f73dc903b4405415349b44254a3eeee7cc889be6f11a9cbcc08853a9a54fd";
+    "687bc9ea142fb1f549216711969c002846a7e5524a3a48b1a5289977b68b4875";
 pub const SMP_CPL0_ELF_SIZE: usize = 978_504;
 
 #[allow(dead_code)]

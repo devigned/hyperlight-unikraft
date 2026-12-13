@@ -278,9 +278,15 @@ async fn smp_linux_elf_python_smoke() {
         .smp_cpl0_syscalls(true)
         .boot()
         .unwrap();
+    let stats_before = sb.kvm_smp_exit_stats().unwrap();
     sb.run("import sys; print('hluk-smp-' + str(6 * 7), sys.version.split()[0])")
         .await
         .unwrap();
+    let delta = sb.kvm_smp_exit_stats().unwrap() - stats_before;
+    assert!(
+        delta.host_calls >= 1 && delta.vm_exits >= 1 && delta.halt_exits >= 1,
+        "unexpected KVM SMP exit delta: {delta:?}"
+    );
     let out = sb.drain_output();
     assert!(out.contains("hluk-smp-42 3."), "{out}");
 }

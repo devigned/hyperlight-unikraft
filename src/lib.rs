@@ -40,9 +40,10 @@ use hyperlight_host::{
     sandbox::snapshot::{OciTag, SnapshotOptions},
 };
 
-// Re-export snapshot and stopped-machine move types so dependents don't need hyperlight-host directly.
+// Re-export snapshot, stopped-machine move, and KVM SMP exit counter types so dependents don't need hyperlight-host directly.
 pub use hyperlight_host::{
-    FrozenContinuation, HostFunctions, StoppedMoveGuestProfile, sandbox::snapshot::Snapshot,
+    FrozenContinuation, HostFunctions, KvmSmpExitStats, StoppedMoveGuestProfile,
+    sandbox::snapshot::Snapshot,
 };
 
 use tracing::{debug, info};
@@ -4800,6 +4801,13 @@ impl AppSandbox {
         self.ensure_running()?;
         Ok(self.sandbox.move_kvm_smp()?)
     }
+
+    /// Return cumulative host call, per-port VM exit, MSI, and dormant-AP
+    /// counters for this Linux x86-64 KVM SMP sandbox.
+    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    pub fn kvm_smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        Ok(self.sandbox.kvm_smp_exit_stats()?)
+    }
 }
 
 /// Restore a sandbox from a saved snapshot — the [`SandboxBuilder::from_snapshot`]
@@ -5918,7 +5926,7 @@ mod tests {
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "084f73dc903b4405415349b44254a3eeee7cc889be6f11a9cbcc08853a9a54fd"
+            "687bc9ea142fb1f549216711969c002846a7e5524a3a48b1a5289977b68b4875"
         );
         assert_eq!(SMP_CPL0_ELF_SIZE, 978_504);
         let hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
@@ -5927,6 +5935,23 @@ mod tests {
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, SMP_CPL0_ELF_SHA256);
+
+        let before = KvmSmpExitStats {
+            host_calls: 2,
+            vm_exits: 10,
+            dormant_ap_epochs: 3,
+            ..KvmSmpExitStats::default()
+        };
+        let after = KvmSmpExitStats {
+            host_calls: 5,
+            vm_exits: 19,
+            dormant_ap_epochs: 7,
+            ..KvmSmpExitStats::default()
+        };
+        let delta = after - before;
+        assert_eq!(delta.host_calls, 3);
+        assert_eq!(delta.vm_exits, 9);
+        assert_eq!(delta.dormant_ap_epochs, 4);
     }
 
     #[tokio::test]

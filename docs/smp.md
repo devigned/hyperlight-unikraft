@@ -15,7 +15,7 @@ field configure multi-vCPU execution on Linux x86-64 KVM (`2..=8` vCPUs; default
 - `smp-embedded-guest` (implies `smp`): embeds one verified CPL0 SMP guest ELF
   at build time from the local path in `HLUK_SMP_CPL0_ELF`, checked in
   `build.rs` against `SMP_CPL0_ELF_SHA256`
-  (`084f73dc903b4405415349b44254a3eeee7cc889be6f11a9cbcc08853a9a54fd`) and
+  (`687bc9ea142fb1f549216711969c002846a7e5524a3a48b1a5289977b68b4875`) and
   `SMP_CPL0_ELF_SIZE` (`978,504` bytes).
 
 ```sh
@@ -60,8 +60,21 @@ Two guest boot modes exist at `2..=8` vCPUs:
   `mremap` grow) any user `munmap`, anonymous or file-backed `MAP_FIXED`,
   `mprotect`, `mremap` shrink, or `madvise` overlapping another process's VMA.
 
-## Concurrent Host I/O and Readiness Serialization
+## Concurrent Host I/O, Epoch Scheduling, and Exit Telemetry
 
+- **Inline BSP, dormant APs, and IPI coalescing:** On Linux x86-64 KVM, BSP 0
+  runs inline on the caller thread while APs `1..vcpus` run on a persistent
+  worker pool.  Untimed-parked APs with empty run queues and no pending wake
+  remain dormant across host `Step` epochs with zero OS thread switches or
+  `KVM_RUN` ioctls; multi-target TLB shootdowns issue a single multicast
+  `SendIpi` exit via `VcpuIpiControl.send_mask`, and duplicate parked-AP wakes
+  coalesce under a per-target token bucket.
+- **`AppSandbox::kvm_smp_exit_stats`:** Under `smp` on Linux x86-64,
+  `AppSandbox::kvm_smp_exit_stats(&self) -> Result<KvmSmpExitStats>` returns
+  cumulative host-call, per-port `KVM_RUN` exit (`VirtqNotify`, `Halt`,
+  `StartVcpu`, `SendIpi`, `ParkVcpu`, signal `EINTR`, scalar-`OUT` retirement),
+  `KVM_SIGNAL_MSI`, coalesced-IPI, and dormant-AP epoch counters (`Sub` yields
+  interval deltas alongside `KVM_GET_STATS_FD` hardware exit counts).
 - **`hostnet`:** `SocketTable` uses an `RwLock` over the descriptor map and a
   per-socket `Mutex<Socket>`, so operations on distinct sockets proceed
   concurrently across vCPUs.  `net_poll` probes duplicate descriptors outside

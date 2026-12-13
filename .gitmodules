@@ -1,7 +1,7 @@
 [submodule "kernel/unikraft"]
 	path = kernel/unikraft
 	url = https://github.com/devigned/unikraft.git
-	branch = smp/kvm-stopped-machine
+	branch = smp/gate5-kvm-perf
 [submodule "kernel/app-elfloader"]
 	path = kernel/app-elfloader
 	# The fork, for arm64 AT_HWCAP, AT_RANDOM and AT_EXECFN on the program's
