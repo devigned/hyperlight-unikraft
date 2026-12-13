@@ -47,6 +47,20 @@ use tracing::{debug, info};
 
 mod async_batch;
 mod async_calls;
+#[cfg(feature = "smp")]
+macro_rules! concurrent_host_fn {
+    ($f:expr) => {
+        hyperlight_host::func::HostFunction::concurrent($f)
+    };
+}
+#[cfg(not(feature = "smp"))]
+macro_rules! concurrent_host_fn {
+    ($f:expr) => {
+        $f
+    };
+}
+pub(crate) use concurrent_host_fn;
+
 mod cgroup;
 #[cfg(feature = "cpio")]
 pub mod cpio;
@@ -1366,6 +1380,19 @@ fn read_stdin(_: &StdinCanceller) -> std::io::Result<Vec<u8>> {
     Ok(data)
 }
 
+fn async_host_call_init(
+    inbox: &Mutex<async_calls::Inbox>,
+    version: u64,
+) -> hyperlight_host::Result<u64> {
+    if version != async_calls::VERSION {
+        return Err(HyperlightError::Error(
+            "incompatible async host-call ABI".into(),
+        ));
+    }
+    inbox.lock().unwrap().negotiated = true;
+    Ok(async_calls::VERSION)
+}
+
 /// Runtime parameters for the guest's host functions.
 ///
 /// Built once during sandbox setup, then used to register identical
@@ -1393,10 +1420,12 @@ pub(crate) struct GuestConfig {
     /// The guest's `/etc/resolv.conf`, written by the kernel at boot and on
     /// every restore; empty leaves the rootfs's own file in place.
     resolv_conf: Arc<Mutex<String>>,
-    /// Host networking state (`None` = networking disabled).  Shared with
-    /// the `net_*` host functions; kept here for the inter-step wait of
-    /// the cooperative step model.
-    net: Option<Arc<hostnet::Net>>,
+    /// Host networking state (disabled when no policy or listen ports are
+    /// configured).  Shared across `net_*`, async batches, inter-step
+    /// readiness waits, and external-resource quiescence checks.
+    net: Arc<hostnet::Net>,
+    /// Host filesystem state and open-handle / in-flight accounting.
+    hostfs: Arc<hostfs::HostFs>,
     /// Events from the guest's last entry, in order; shared with the event
     /// host functions, which push, and drained by [`absorb`](Self::absorb).
     events: Arc<Mutex<Vec<Event>>>,
@@ -1406,7 +1435,6 @@ pub(crate) struct GuestConfig {
     /// The embedder's functions, served through `HostCall`.
     host_functions: HostFunctionTable,
     async_inbox: Arc<Mutex<async_calls::Inbox>>,
-    batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
     halt_failed: std::sync::atomic::AtomicBool,
     /// What those events add up to.
     guest: Mutex<Guest>,
@@ -1443,9 +1471,12 @@ impl GuestConfig {
                 .as_ref()
                 .map(|_| NetworkPolicy::AllowList(AllowList::empty()))
         });
-        let net = network.map(|policy| {
-            Arc::new(hostnet::Net::new(policy, listen_ports).with_listen_redirect(listen_redirect))
-        });
+        let net = match network {
+            Some(policy) => Arc::new(
+                hostnet::Net::new(policy, listen_ports).with_listen_redirect(listen_redirect),
+            ),
+            None => Arc::new(hostnet::Net::disabled()),
+        };
         Self {
             cmdline,
             scratch_size,
@@ -1456,11 +1487,11 @@ impl GuestConfig {
             env_str: Arc::new(Mutex::new(String::new())),
             resolv_conf: Arc::new(Mutex::new(String::new())),
             net,
+            hostfs: Arc::new(hostfs::HostFs::new()),
             events: Arc::new(Mutex::new(Vec::new())),
             result: Arc::new(Mutex::new(None)),
             host_functions: HostFunctionTable::default(),
             async_inbox: Arc::default(),
-            batch_filesystem: Mutex::default(),
             halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
@@ -1879,23 +1910,13 @@ impl GuestConfig {
         target.register_host_function(
             "AsyncHostCallInit",
             move |version: u64| -> hyperlight_host::Result<u64> {
-                if version != async_calls::VERSION {
-                    return Err(HyperlightError::Error(
-                        "incompatible async host-call ABI".into(),
-                    ));
-                }
-                inbox.lock().unwrap().negotiated = true;
-                Ok(async_calls::VERSION)
+                async_host_call_init(&inbox, version)
             },
         )?;
-        let filesystem = hostfs::register(target, &self.mounts, &self.profile)?;
-        *self.batch_filesystem.lock().unwrap() = filesystem.clone();
+        let filesystem = hostfs::register(&self.hostfs, target, &self.mounts, &self.profile)?;
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
-        let net = self
-            .net
-            .clone()
-            .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+        let net = self.net.clone();
         let prof = self.profile.clone();
         let console = self.console.clone();
         target.register_host_function(
@@ -1948,15 +1969,7 @@ impl GuestConfig {
         // a guest saved under one and restored without it has its sockets
         // die on resume, and one saved without and restored under one gets
         // to use the network.
-        match &self.net {
-            Some(net) => hostnet::register(target, net, &self.profile, &self.async_inbox)?,
-            None => hostnet::register(
-                target,
-                &Arc::new(hostnet::Net::disabled()),
-                &self.profile,
-                &self.async_inbox,
-            )?,
-        }
+        hostnet::register(target, &self.net, &self.profile, &self.async_inbox)?;
 
         Ok(())
     }
@@ -1996,12 +2009,13 @@ impl GuestConfig {
             Ok(report) => report,
             Err(e) => {
                 // A guest stopped short (an abort, a crash, a cancel) poisons
-                // the sandbox: its timeline ends here, and a character it left
-                // cut short with it.  A call refused before the guest ran (too
-                // large for H2G, say) leaves it going, and the character too.
-                if sandbox.status().is_poisoned() {
-                    self.console.finish();
-                }
+                // the sandbox: its timeline ends here, and any pending async
+                // calls or cut-short console character end with it.  A call
+                // refused before the guest ran (too large for H2G, say) leaves
+                // it going, and both intact.
+                self.finish_entry_error(
+                    sandbox.status().is_poisoned() || sandbox.status().is_unrecoverable(),
+                );
                 return Err(e.into());
             }
         };
@@ -2017,6 +2031,13 @@ impl GuestConfig {
         let yielded = self.absorb()?;
         debug!(?yielded, name, "entry");
         Ok(yielded)
+    }
+
+    fn finish_entry_error(&self, terminal_timeline: bool) {
+        if terminal_timeline {
+            self.async_inbox.lock().unwrap().clear();
+            self.console.finish();
+        }
     }
 
     fn record_yield(
@@ -2071,11 +2092,8 @@ impl GuestConfig {
             report.result.to_vec(),
         )?;
         if !report.batch.is_empty() {
-            let filesystem = self.batch_filesystem.lock().unwrap().clone();
-            let net = self
-                .net
-                .clone()
-                .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+            let filesystem = self.hostfs.batch_functions();
+            let net = self.net.clone();
             let ids = self.profile.time("halt submissions", || {
                 async_batch::submit(
                     report.batch,
@@ -2162,7 +2180,33 @@ impl GuestConfig {
     /// means the guest is blocked for good: nothing the host watches, or
     /// could watch, will ever change its state.
     fn can_wake(&self) -> bool {
-        self.next_wakeup_at().is_some() || self.net.as_ref().is_some_and(|n| n.has_waitable())
+        self.next_wakeup_at().is_some() || self.net.has_waitable()
+    }
+
+    /// True iff zero `HostFs` handles/in-flight ops, zero `SocketTable`
+    /// descriptors/waiters, and zero pending asynchronous host calls exist.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_quiesced(&self) -> bool {
+        self.hostfs.is_quiesced()
+            && self.net.is_quiesced()
+            && !self
+                .async_inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_pending()
+    }
+
+    /// Build the external-resource quiescence guard wired into `hyperlight_host::SandboxBuilder`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn quiescence_guard(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let hostfs = self.hostfs.clone();
+        let net = self.net.clone();
+        let inbox = self.async_inbox.clone();
+        Arc::new(move || {
+            hostfs.is_quiesced()
+                && net.is_quiesced()
+                && !inbox.lock().unwrap_or_else(|e| e.into_inner()).is_pending()
+        })
     }
 }
 
@@ -3386,23 +3430,16 @@ impl AppSandbox {
         if let Some(exit) = self.exited {
             return Ok(exit);
         }
-        if !self.async_calls.is_pending()
-            && self
-                .config
-                .net
-                .as_ref()
-                .is_some_and(|net| net.needs_async_wait())
-        {
+        // Interest in a socket needs a wait the guest submits; an unrelated
+        // call still pending must not keep that wait from being asked for.
+        if self.config.net.needs_async_wait() {
             let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
             if !matches!(self.note(yielded), Yield::Blocked { .. }) {
                 return Ok(yielded);
             }
-            if self
-                .config
-                .net
-                .as_ref()
-                .is_some_and(|net| net.needs_async_wait())
-            {
+            // With another call pending the guest may be parked on that
+            // alone, having armed an interest it no longer waits on.
+            if !self.async_calls.is_pending() && self.config.net.needs_async_wait() {
                 return Err(Error::Wait(std::io::Error::other(
                     "the kernel did not submit an asynchronous network wait",
                 )));
@@ -3723,11 +3760,10 @@ impl AppSandbox {
         // from its own: known where the snapshot recorded it, unknown
         // where it did not.
         self.config.scratch_size = recorded.map(mb_to_bytes);
-        // The host sockets belong to the guest state just discarded; the
-        // restored guest re-creates the ones it holds on its resume entry.
-        if let Some(net) = &self.config.net {
-            net.reset();
-        }
+        // The host sockets and open handles belong to the guest state just
+        // discarded; the restored guest re-creates the ones it holds on its resume entry.
+        self.config.hostfs.reset();
+        self.config.net.reset();
         self.exited = None;
         self.pending = None;
         self.async_calls.clear();
@@ -3841,7 +3877,7 @@ impl AppSandbox {
     /// redirect on new ports; one the guest bound to port 0 is given a new
     /// guest port too.
     pub fn listen_addr(&self, port: u16) -> Option<SocketAddr> {
-        self.config.net.as_ref()?.listen_addr(port)
+        self.config.net.listen_addr(port)
     }
 }
 
@@ -4254,8 +4290,12 @@ mod tests {
     fn listen_ports_alone_enable_networking() {
         let config =
             |ports| GuestConfig::new(String::new(), None, 0, 0, Vec::new(), None, ports, None);
-        assert!(config(None).net.is_none());
-        assert!(config(Some(ListenPorts::from_ports([8080]))).net.is_some());
+        assert!(!config(None).net.is_enabled());
+        assert!(
+            config(Some(ListenPorts::from_ports([8080])))
+                .net
+                .is_enabled()
+        );
     }
 
     #[test]
@@ -4687,5 +4727,122 @@ mod tests {
         assert!(scan_cpio(&shell).runtime.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    type CapturedHostFn = Box<
+        dyn Fn(
+                Vec<hyperlight_host::func::ParameterValue>,
+            ) -> hyperlight_host::Result<hyperlight_host::func::ReturnValue>
+            + Send
+            + Sync,
+    >;
+
+    #[derive(Default)]
+    struct CallMap(std::collections::HashMap<String, CapturedHostFn>);
+
+    impl hyperlight_host::func::Registerable for CallMap {
+        fn register_host_function<Args, Output>(
+            &mut self,
+            name: &str,
+            hf: impl Into<hyperlight_host::func::HostFunction<Output, Args>>,
+        ) -> hyperlight_host::Result<()>
+        where
+            Args: hyperlight_host::func::ParameterTuple,
+            Output: hyperlight_host::func::SupportedReturnType,
+        {
+            let hf = hf.into();
+            self.0.insert(
+                name.to_string(),
+                Box::new(move |args| Ok(hf.call(Args::from_value(args)?)?.into_value())),
+            );
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn quiescence_guard_tracks_hostfs_and_socket_table_handles() {
+        use hyperlight_host::func::{ParameterValue, ReturnValue};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), b"quiesce").unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+
+        let config = GuestConfig::new(
+            "unikraft-hyperlight".into(),
+            Some(64 * MIB),
+            0,
+            0,
+            vec![Mount::rw(dir.path(), "/mnt/work")],
+            Some(NetworkPolicy::AllowAll),
+            None,
+            None,
+        );
+        let mut calls = CallMap::default();
+        config.register(&mut calls).unwrap();
+        let guard = config.quiescence_guard();
+
+        assert!(guard());
+        assert!(config.is_quiesced());
+
+        let file_fd = config
+            .hostfs
+            .open_file(0, "note.txt", false, false, false)
+            .unwrap();
+        assert!(!guard());
+        config.hostfs.close(file_fd).unwrap();
+        assert!(guard());
+
+        let dir_fd = config.hostfs.open_dir(0, "nested").unwrap();
+        assert!(!guard());
+        config.hostfs.close(dir_fd).unwrap();
+        assert!(guard());
+
+        let ReturnValue::Int(sock_fd) = calls.0["net_socket"](vec![
+            ParameterValue::Int(2), // AF_INET
+            ParameterValue::Int(2), // SOCK_DGRAM
+            ParameterValue::Int(0),
+        ])
+        .unwrap() else {
+            panic!("net_socket must return Int");
+        };
+        assert!(sock_fd >= 3);
+        assert!(!guard());
+        assert_eq!(
+            calls.0["net_close"](vec![ParameterValue::Int(sock_fd)]).unwrap(),
+            ReturnValue::Int(0)
+        );
+        assert!(guard());
+
+        let file_fd = config
+            .hostfs
+            .open_file(0, "note.txt", true, false, false)
+            .unwrap();
+        let ReturnValue::Int(sock_fd) = calls.0["net_socket"](vec![
+            ParameterValue::Int(2),
+            ParameterValue::Int(1), // SOCK_STREAM
+            ParameterValue::Int(0),
+        ])
+        .unwrap() else {
+            panic!("net_socket must return Int");
+        };
+        assert!(!guard());
+        config.hostfs.close(file_fd).unwrap();
+        assert!(!guard(), "open socket still blocks quiescence");
+        assert_eq!(
+            calls.0["net_close"](vec![ParameterValue::Int(sock_fd)]).unwrap(),
+            ReturnValue::Int(0)
+        );
+        assert!(guard());
+
+        calls.0["AsyncHostCallInit"](vec![ParameterValue::ULong(async_calls::VERSION)]).unwrap();
+        let id = config
+            .async_inbox
+            .lock()
+            .unwrap()
+            .submit_reply(std::future::pending())
+            .unwrap();
+        assert!(!guard());
+        config.async_inbox.lock().unwrap().cancel(id);
+        assert!(guard());
     }
 }

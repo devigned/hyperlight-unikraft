@@ -39,6 +39,9 @@ cpio = ["dep:tar"]
 # The `fuzzing` module the fuzz targets in fuzz/ drive the host functions
 # through; not a stable API.
 fuzzing = []
+# Multi-vCPU execution (`SandboxBuilder::vcpus`, `--cpus`, concurrent `fs_*`
+# and `net_*` handlers, and stopped-machine live move) on Linux x86-64 KVM.
+smp = []
 
 [dependencies]
 anyhow = "1"

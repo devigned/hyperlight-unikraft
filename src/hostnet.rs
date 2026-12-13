@@ -35,8 +35,8 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
 use std::task::{Context, Poll, ready};
 use std::time::Duration;
 
@@ -184,10 +184,10 @@ struct NetworkWait(Weak<Net>, Arc<AtomicBool>);
 
 impl Drop for NetworkWait {
     fn drop(&mut self) {
-        if self.1.swap(false, Ordering::Relaxed)
+        if self.1.swap(false, Ordering::AcqRel)
             && let Some(net) = self.0.upgrade()
         {
-            net.async_waiting.store(false, Ordering::Relaxed);
+            net.async_waiting.store(false, Ordering::Release);
         }
     }
 }
@@ -371,9 +371,113 @@ struct Socket {
     /// not watched, or unread data on it would make every wait return at
     /// once and spin the step loop.
     interests: PollFlags,
+    /// Bumped by every poll probe; an interest update from an older probe
+    /// would overwrite what a newer one armed, so it is dropped.
+    poll_seq: u64,
+    /// Orders this socket's calls that wait on a policy verdict.
+    turn: Arc<Turn>,
+    /// The table's generation, and the one this socket was made in.  Clearing
+    /// the table advances it, which revokes calls authorized earlier even on
+    /// a socket the guest has since closed.
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    born: u64,
+}
+
+/// Submission order of one socket's pending calls.  Tickets are taken
+/// while the batch function's lock orders submissions; each call's I/O
+/// then waits for the ones before it, however long its own verdict took.
+#[derive(Default)]
+struct Turn {
+    state: Mutex<TurnState>,
+}
+
+#[derive(Default)]
+struct TurnState {
+    next: u64,
+    served: u64,
+    finished: std::collections::BTreeSet<u64>,
+    waiting: Vec<std::task::Waker>,
+}
+
+impl Turn {
+    fn state(&self) -> MutexGuard<'_, TurnState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn idle(&self) -> bool {
+        let s = self.state();
+        s.next == s.served
+    }
+}
+
+/// One place in a socket's [`Turn`]; given up when dropped, whether the
+/// call ran, was refused or was cancelled.
+struct SocketOpGuard(Arc<AtomicUsize>);
+
+impl SocketOpGuard {
+    fn new(in_flight: &Arc<AtomicUsize>) -> Self {
+        in_flight.fetch_add(1, Ordering::AcqRel);
+        Self(in_flight.clone())
+    }
+}
+
+impl Drop for SocketOpGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct TurnTicket {
+    turn: Arc<Turn>,
+    n: u64,
+    _op: SocketOpGuard,
+}
+
+impl TurnTicket {
+    fn new(turn: Arc<Turn>, op: SocketOpGuard) -> Self {
+        let n = {
+            let mut s = turn.state();
+            s.next += 1;
+            s.next - 1
+        };
+        Self { turn, n, _op: op }
+    }
+
+    async fn wait(&self) {
+        std::future::poll_fn(|cx| {
+            let mut s = self.turn.state();
+            if s.served == self.n {
+                return std::task::Poll::Ready(());
+            }
+            s.waiting.push(cx.waker().clone());
+            std::task::Poll::Pending
+        })
+        .await
+    }
+}
+
+impl Drop for TurnTicket {
+    fn drop(&mut self) {
+        let waiting = {
+            let mut guard = self.turn.state();
+            let s = &mut *guard;
+            s.finished.insert(self.n);
+            while s.finished.remove(&s.served) {
+                s.served += 1;
+            }
+            std::mem::take(&mut s.waiting)
+        };
+        for waker in waiting {
+            waker.wake();
+        }
+    }
 }
 
 impl Socket {
+    fn revoked(&self) -> bool {
+        self.epoch.load(Ordering::Acquire) != self.born
+    }
+
     fn register(&mut self, runtime: tokio::runtime::Id) -> std::io::Result<&mut AsyncSocket> {
         if self
             .registration
@@ -399,49 +503,77 @@ impl Socket {
     }
 }
 
-/// Guest fd → host socket. Dropping an entry releases all its socket state.
+/// Guest fd → host socket.  The map lock is held only to find, add or
+/// remove an entry; each socket has its own lock, so one vCPU's call on a
+/// socket never waits for another's call on a different one.  An entry
+/// dropped from the map lives on until the calls that already found it
+/// return, and then its socket closes.
 struct SocketTable {
-    sockets: HashMap<i32, Socket>,
+    inner: RwLock<TableInner>,
+    epoch: Arc<std::sync::atomic::AtomicU64>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+struct TableInner {
+    sockets: HashMap<i32, Arc<Mutex<Socket>>>,
     next_fd: i32,
+}
+
+type SocketRef = Arc<Mutex<Socket>>;
+
+/// A socket's state, locked.  A holder that panicked left nothing a
+/// later call cannot read.
+fn lock(socket: &Mutex<Socket>) -> MutexGuard<'_, Socket> {
+    socket.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl SocketTable {
     fn new() -> Self {
         Self {
-            sockets: HashMap::new(),
-            next_fd: 3, // skip stdin/stdout/stderr
+            epoch: Arc::default(),
+            in_flight: Arc::default(),
+            inner: RwLock::new(TableInner {
+                sockets: HashMap::new(),
+                next_fd: 3, // skip stdin/stdout/stderr
+            }),
         }
     }
 
-    /// Record the outcome of a send on `fd` for the inter-step wait.
-    fn note_send(&mut self, fd: i32, result: &Res<usize>) -> Res<()> {
-        let socket = self.entry_mut(fd)?;
-        match result {
-            Err(e) if *e == errno::EAGAIN => {
-                socket.interests.insert(PollFlags::OUT);
-            }
-            Ok(_) => {
-                socket.interests.remove(PollFlags::OUT);
-            }
-            Err(_) => {}
-        }
-        Ok(())
+    fn op_guard(&self) -> SocketOpGuard {
+        SocketOpGuard::new(&self.in_flight)
+    }
+
+    fn is_quiesced(&self) -> bool {
+        self.in_flight.load(Ordering::Acquire) == 0 && self.read().sockets.is_empty()
+    }
+
+    fn read(&self) -> std::sync::RwLockReadGuard<'_, TableInner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn write(&self) -> std::sync::RwLockWriteGuard<'_, TableInner> {
+        self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
     fn insert(
-        &mut self,
+        &self,
         sock: OwnedFd,
         udp: bool,
         origin: Option<(AddressFamily, Option<Protocol>)>,
     ) -> Res<i32> {
-        if self.sockets.len() >= MAX_SOCKETS {
+        let mut inner = self.write();
+        if inner.sockets.len() >= MAX_SOCKETS {
             return Err(errno::EMFILE);
         }
-        let fd = self.next_fd;
-        self.next_fd = self.next_fd.wrapping_add(1);
-        self.sockets.insert(
+        // A number a live socket holds is never handed out again.
+        let mut fd = inner.next_fd;
+        while inner.sockets.contains_key(&fd) {
+            fd = fd.wrapping_add(1);
+        }
+        inner.next_fd = fd.wrapping_add(1);
+        inner.sockets.insert(
             fd,
-            Socket {
+            Arc::new(Mutex::new(Socket {
                 handle: sock,
                 meta: SockMeta {
                     udp,
@@ -453,58 +585,109 @@ impl SocketTable {
                 },
                 registration: None,
                 interests: PollFlags::empty(),
-            },
+                poll_seq: 0,
+                turn: Arc::default(),
+                epoch: self.epoch.clone(),
+                born: self.epoch.load(Ordering::Acquire),
+            })),
         );
         Ok(fd)
     }
 
+    /// The socket `fd` names, to be locked by the caller.
+    fn get(&self, fd: i32) -> Res<SocketRef> {
+        self.read().sockets.get(&fd).cloned().ok_or(errno::EBADF)
+    }
+
     fn meta(&self, fd: i32) -> Res<SockMeta> {
-        self.sockets.get(&fd).map(|s| s.meta).ok_or(errno::EBADF)
+        let sock = self.get(fd)?;
+        let meta = lock(&sock).meta;
+        Ok(meta)
     }
 
-    fn entry_mut(&mut self, fd: i32) -> Res<&mut Socket> {
-        self.sockets.get_mut(&fd).ok_or(errno::EBADF)
+    fn remove(&self, fd: i32) -> Res<SocketRef> {
+        self.write().sockets.remove(&fd).ok_or(errno::EBADF)
     }
 
-    fn set_guest(&mut self, fd: i32, guest: Option<GuestBind>) {
-        if let Some(socket) = self.sockets.get_mut(&fd) {
-            socket.meta.guest = guest;
-        }
+    /// Every socket, as of now.
+    fn all(&self) -> Vec<(i32, SocketRef)> {
+        self.read()
+            .sockets
+            .iter()
+            .map(|(&fd, s)| (fd, s.clone()))
+            .collect()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.read().sockets.len()
+    }
+
+    #[cfg(test)]
+    fn contains_key(&self, fd: &i32) -> bool {
+        self.read().sockets.contains_key(fd)
+    }
+
+    fn clear(&self) {
+        // Dropped outside the map lock.
+        let dropped = {
+            let mut inner = self.write();
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+            std::mem::take(&mut inner.sockets)
+        };
+        drop(dropped);
     }
 
     /// Whether a socket of the guest's other than `fd` is bound, under a
     /// listen redirect, to guest port `port`: two would leave
     /// [`Net::listen_addr`] unable to tell which one the port names.
     /// Accepted connections share their listener's port and do not count.
+    /// The caller holds `Net::redirect_binds` and no per-socket lock.
     fn guest_port_taken(&self, fd: i32, port: u16) -> bool {
-        self.sockets.iter().any(|(&other, socket)| {
-            let m = &socket.meta;
-            other != fd && m.origin.is_some() && m.guest.is_some_and(|g| g.addr.port() == port)
+        self.all().into_iter().any(|(other, socket)| {
+            other != fd && {
+                let m = lock(&socket).meta;
+                m.origin.is_some() && m.guest.is_some_and(|g| g.addr.port() == port)
+            }
         })
     }
+}
 
-    /// Bind the host socket of stream socket `fd` (of family `af`) at the
-    /// redirect address, on a port the host picks, and return that port.
-    fn bind_at_redirect(&self, fd: i32, af: AddressFamily, redirect: IpAddr) -> Res<u16> {
-        let sock = self.get(fd)?;
-        let at = SocketAddr::new(redirect_ip(redirect, af)?, 0);
-        net::bind(sock, &at).map_err(from_rustix)?;
-        Ok(local_port(sock))
+impl Socket {
+    /// Record the outcome of a send for the inter-step wait.
+    fn note_send(&mut self, result: &Res<usize>) {
+        match result {
+            Err(e) if *e == errno::EAGAIN => {
+                self.interests.insert(PollFlags::OUT);
+            }
+            Ok(_) => {
+                self.interests.remove(PollFlags::OUT);
+            }
+            Err(_) => {}
+        }
     }
 
-    /// A fresh datagram socket like `fd`'s, with the options the guest can
+    /// Bind the host socket of stream socket (of family `af`) at the
+    /// redirect address, on a port the host picks, and return that port.
+    fn bind_at_redirect(&self, af: AddressFamily, redirect: IpAddr) -> Res<u16> {
+        let at = SocketAddr::new(redirect_ip(redirect, af)?, 0);
+        net::bind(&self.handle, &at).map_err(from_rustix)?;
+        Ok(local_port(&self.handle))
+    }
+
+    /// A fresh datagram socket like this one, with the options the guest can
     /// set: what [`renew`](Self::renew) and [`reconnect`](Self::reconnect)
     /// put in its place.
     #[cfg(target_vendor = "apple")]
-    fn fresh_dgram(&self, fd: i32) -> Res<(OwnedFd, AddressFamily)> {
-        let Some((af, proto)) = self.meta(fd)?.origin else {
+    fn fresh_dgram(&self) -> Res<(OwnedFd, AddressFamily)> {
+        let Some((af, proto)) = self.meta.origin else {
             return Err(errno::EOPNOTSUPP);
         };
         let sock =
             net::socket_with(af, SocketType::DGRAM, socket_flags(), proto).map_err(from_rustix)?;
         apple_socket_setup(&sock)?;
         rustix::io::ioctl_fionbio(&sock, true).map_err(from_rustix)?;
-        copy_dgram_options(self.get(fd)?, &sock, af);
+        copy_dgram_options(&self.handle, &sock, af);
         Ok((sock, af))
     }
 
@@ -513,17 +696,16 @@ impl SocketTable {
     /// guest bound the old one (as on Linux, a port the kernel picked is
     /// dropped).  Datagrams still queued are lost.
     #[cfg(target_vendor = "apple")]
-    fn renew(&mut self, fd: i32) -> Res<()> {
-        let bound = self.meta(fd)?.bound;
-        let (sock, _) = self.fresh_dgram(fd)?;
+    fn renew(&mut self) -> Res<()> {
+        let bound = self.meta.bound;
+        let (sock, _) = self.fresh_dgram()?;
         // Replacing the old socket closes it, which frees the port for the
         // new one: binding first would fail with EADDRINUSE.
-        let entry = self.entry_mut(fd)?;
-        entry.registration = None;
-        entry.handle = sock;
-        entry.meta.peer = None;
+        self.registration = None;
+        self.handle = sock;
+        self.meta.peer = None;
         if let Some(addr) = bound {
-            net::bind(self.get(fd)?, &addr).map_err(from_rustix)?;
+            net::bind(&self.handle, &addr).map_err(from_rustix)?;
         }
         Ok(())
     }
@@ -536,16 +718,16 @@ impl SocketTable {
     /// a connect that fails leaves the old association.  Datagrams still
     /// queued on the old socket are lost.
     #[cfg(target_vendor = "apple")]
-    fn reconnect(&mut self, fd: i32, addr: SocketAddr) -> Res<()> {
+    fn reconnect(&mut self, addr: SocketAddr) -> Res<()> {
         // Already this peer: nothing to do (and a second socket with the
         // same four-tuple would be refused).
-        if self.meta(fd)?.peer == Some(addr) {
+        if self.meta.peer == Some(addr) {
             return Ok(());
         }
-        let local = net::getsockname(self.get(fd)?).map_err(from_rustix)?;
+        let local = net::getsockname(&self.handle).map_err(from_rustix)?;
         let local = SocketAddr::try_from(local).map_err(|_| errno::EAFNOSUPPORT)?;
-        let (sock, _) = self.fresh_dgram(fd)?;
-        let old = self.get(fd)?;
+        let (sock, _) = self.fresh_dgram()?;
+        let old = &self.handle;
         let reuse = sockopt::socket_reuseport(old).unwrap_or(false);
         sockopt::set_socket_reuseport(old, true).map_err(from_rustix)?;
         let r = sockopt::set_socket_reuseport(&sock, true)
@@ -558,25 +740,16 @@ impl SocketTable {
         }
         let _ = sockopt::set_socket_reuseport(&sock, reuse);
         // Replacing the old socket closes it.
-        let entry = self.entry_mut(fd)?;
-        entry.registration = None;
-        entry.handle = sock;
-        entry.meta.peer = Some(addr);
+        self.registration = None;
+        self.handle = sock;
+        self.meta.peer = Some(addr);
         Ok(())
-    }
-
-    fn get(&self, fd: i32) -> Res<&OwnedFd> {
-        self.sockets.get(&fd).map(|s| &s.handle).ok_or(errno::EBADF)
-    }
-
-    fn remove(&mut self, fd: i32) -> Res<Socket> {
-        self.sockets.remove(&fd).ok_or(errno::EBADF)
     }
 }
 
 /// Give `new` the options of `old` that the guest can set on a datagram
-/// socket (see [`Net::setsockopt`]), before [`SocketTable::renew`] or
-/// [`SocketTable::reconnect`] binds it: SO_REUSEADDR/SO_REUSEPORT decide
+/// socket (see [`Net::setsockopt`]), before [`Socket::renew`] or
+/// [`Socket::reconnect`] binds it: SO_REUSEADDR/SO_REUSEPORT decide
 /// whether that bind succeeds.  An option the socket's family lacks fails
 /// to read and is skipped.
 #[cfg(target_vendor = "apple")]
@@ -653,12 +826,15 @@ fn redirect_ip(redirect: IpAddr, af: AddressFamily) -> Res<IpAddr> {
 // ── Net ─────────────────────────────────────────────────────────────
 
 pub(crate) struct Net {
-    /// The `net_*` closures share this state through an `Arc`, which
-    /// needs it to be `Sync` (Hyperlight wants each closure `Send +
-    /// 'static`).  Hence a mutex, even though a sandbox has one vCPU
-    /// and never makes two host calls at once: the lock is uncontended
-    /// and is held across the (non-blocking) syscalls without harm.
-    table: Mutex<SocketTable>,
+    /// The `net_*` closures share this state through an `Arc`.  Under SMP
+    /// several vCPUs call at once, so the table locks only the map and each
+    /// socket has its own lock, held across its non-blocking syscalls but
+    /// never across a policy callback or a wait.  A call locks at most one
+    /// socket (bar [`SocketTable::guest_port_taken`], serialized by
+    /// `redirect_binds`).
+    table: SocketTable,
+    /// Serializes the check that guest listen ports are unique.
+    redirect_binds: Mutex<()>,
     /// `None` when the guest has no network: `socket()` is refused, so
     /// nothing else can happen.  The `net_*` functions exist all the same,
     /// since a restore must offer every host function the snapshot's
@@ -690,7 +866,8 @@ impl Net {
             });
         }
         Self {
-            table: Mutex::new(SocketTable::new()),
+            table: SocketTable::new(),
+            redirect_binds: Mutex::new(()),
             policy: Some(policy),
             listen_ports,
             listen_redirect: None,
@@ -710,7 +887,8 @@ impl Net {
     /// with `EACCES`, as a policy refuses a destination.
     pub(crate) fn disabled() -> Self {
         Self {
-            table: Mutex::new(SocketTable::new()),
+            table: SocketTable::new(),
+            redirect_binds: Mutex::new(()),
             policy: None,
             listen_ports: None,
             listen_redirect: None,
@@ -719,17 +897,12 @@ impl Net {
         }
     }
 
-    fn table(&self) -> MutexGuard<'_, SocketTable> {
-        self.table.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn socket_io<'a>(&self, table: &'a mut SocketTable, fd: i32) -> Res<Option<&'a AsyncSocketIo>> {
+    fn socket_io<'a>(&self, entry: &'a mut Socket, fd: i32) -> Res<Option<&'a AsyncSocketIo>> {
         // Boot, submit and restore can enter the guest outside a runtime.
         // They do immediate I/O only; queued futures wait for the next step.
         let Ok(runtime) = tokio::runtime::Handle::try_current() else {
             return Ok(None);
         };
-        let entry = table.entry_mut(fd)?;
         let meta = entry.meta;
         let protocol = if meta.udp {
             net::ipproto::UDP
@@ -769,37 +942,94 @@ impl Net {
         if allowed { Ok(()) } else { Err(errno::EACCES) }
     }
 
+    /// Authorizes and performs one network call on `sock`, the exact
+    /// socket the guest named, not whatever the number names later.
+    ///
+    /// `check` holds any further verdict (a DNS question's name) and `io`
+    /// only the I/O.  When the policy's answer may take a while (an
+    /// embedder's filter, or a name lookup), or an earlier call on this
+    /// socket is still waiting on its own, the call becomes a pending
+    /// reply: verdicts run off the batch function's lock and with no
+    /// socket lock held; calls on one socket then do their I/O in the
+    /// order they were submitted, and a call cancelled before then does
+    /// none.  A call already submitted when the guest closes the number
+    /// still runs, as it would have inline; the sandbox dropping or
+    /// resetting revokes them all.
     fn authorized_reply(
         self: &Arc<Self>,
-        addr: SocketAddr,
-        udp: bool,
+        sock: &SocketRef,
+        dest: Option<(SocketAddr, bool)>,
+        slow_check: bool,
         inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
-        operation: impl FnOnce(&Self) -> i32 + Send + 'static,
+        check: impl FnOnce(&Self) -> Res<()> + Send + 'static,
+        io: impl FnOnce(&Self, &SocketRef) -> i32 + Send + 'static,
     ) -> Vec<u8> {
-        let Some(policy) = &self.policy else {
+        // Without a destination to authorize (a stream send), only `check`
+        // may refuse.
+        if dest.is_some() && self.policy.is_none() {
             return int_reply(-errno::EACCES);
+        }
+        let turn = lock(sock).turn.clone();
+        let filter = matches!(self.policy, Some(NetworkPolicy::Filter(_)));
+        let immediate = match (&self.policy, dest) {
+            (_, None) => Some(true),
+            (Some(policy), Some((addr, udp))) if !filter => policy.allows_now(&addr, udp),
+            _ => None,
         };
-        let allowed = policy.allows_now(&addr, udp);
-        if let Some(allowed) = allowed {
-            return int_reply(if allowed {
-                operation(self)
-            } else {
-                -errno::EACCES
+        // A verdict that may ask the embedder is never taken inline.
+        let slow = filter && (dest.is_some() || slow_check);
+        if let (Some(allowed), true, false) = (immediate, turn.idle(), slow) {
+            return int_reply(match (allowed, check(self)) {
+                (false, _) => -errno::EACCES,
+                (true, Err(e)) => -e,
+                (true, Ok(())) => io(self, sock),
             });
         }
-        let policy = policy.clone();
+        let ticket = TurnTicket::new(turn, self.table.op_guard());
+        let policy = self.policy.clone();
         let net = self.clone();
+        let sock = sock.clone();
         let reply = async move {
-            int_reply(if policy.allows_async(&addr, udp).await {
-                operation(&net)
+            let verdict: Result<(), i32> = if filter && (dest.is_some() || slow_check) {
+                // An embedder's filter runs arbitrary code: neither this
+                // task nor the batch function waits on it.
+                let worker = net.clone();
+                tokio::task::spawn_blocking(move || {
+                    let allowed = match (&worker.policy, dest) {
+                        (Some(policy), Some((addr, udp))) => policy.allows_now(&addr, udp),
+                        _ => Some(true),
+                    };
+                    match allowed {
+                        Some(true) => check(&worker).map_err(|e| -e),
+                        _ => Err(-errno::EACCES),
+                    }
+                })
+                .await
+                .unwrap_or(Err(-errno::EIO))
             } else {
-                -errno::EACCES
+                let allowed = match (immediate, &policy, dest) {
+                    (Some(allowed), _, _) => allowed,
+                    (None, Some(policy), Some((addr, udp))) => {
+                        policy.allows_async(&addr, udp).await
+                    }
+                    _ => false,
+                };
+                if allowed {
+                    check(&net).map_err(|e| -e)
+                } else {
+                    Err(-errno::EACCES)
+                }
+            };
+            ticket.wait().await;
+            int_reply(match verdict {
+                Ok(()) => io(&net, &sock),
+                Err(e) => e,
             })
         };
         match inbox.lock().unwrap().submit_reply(reply) {
             Ok(id) => crate::async_calls::pending_reply(id),
             Err(error) => {
-                tracing::warn!(%error, "cannot queue asynchronous network policy check");
+                tracing::warn!(%error, "cannot queue network policy check");
                 int_reply(-errno::ENOBUFS)
             }
         }
@@ -811,16 +1041,24 @@ impl Net {
         addr: SocketAddr,
         inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
     ) -> Vec<u8> {
-        let meta = match self.table().meta(fd) {
-            Ok(meta) => meta,
+        let sock = match self.table.get(fd) {
+            Ok(sock) => sock,
             Err(e) => return int_reply(-e),
         };
+        let meta = lock(&sock).meta;
         if !meta.udp {
-            return self.authorized_reply(addr, false, inbox, move |net| {
-                ret(net.connect_allowed(fd, addr), |()| 0)
-            });
+            return self.authorized_reply(
+                &sock,
+                Some((addr, false)),
+                false,
+                inbox,
+                |_| Ok(()),
+                move |net, sock| ret(net.connect_on(fd, sock, addr), |()| 0),
+            );
         }
-        int_reply(ret(self.connect_allowed(fd, addr), |()| 0))
+        // UDP connect sends nothing and consults no policy: the
+        // destination is checked at each send.
+        int_reply(ret(self.connect_on(fd, &sock, addr), |()| 0))
     }
 
     fn send_reply(
@@ -829,18 +1067,23 @@ impl Net {
         data: Vec<u8>,
         inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
     ) -> Vec<u8> {
-        let meta = match self.table().meta(fd) {
-            Ok(meta) => meta,
+        let sock = match self.table.get(fd) {
+            Ok(sock) => sock,
             Err(e) => return int_reply(-e),
         };
-        if meta.udp
-            && let Some(peer) = meta.peer
-        {
-            return self.authorized_reply(peer, true, inbox, move |net| {
-                ret(net.send_allowed(fd, &data, meta), |sent| sent as i32)
-            });
-        }
-        int_reply(ret(self.send_allowed(fd, &data, meta), |sent| sent as i32))
+        let meta = lock(&sock).meta;
+        let data = Arc::new(data);
+        let checked = data.clone();
+        let dest = meta.peer.filter(|_| meta.udp).map(|peer| (peer, true));
+        let slow_check = dest.is_some() || meta.peer.is_some_and(|p| p.port() == 53);
+        self.authorized_reply(
+            &sock,
+            dest,
+            slow_check,
+            inbox,
+            move |net| net.check_send(&checked, meta),
+            move |net, sock| ret(net.send_on(fd, sock, &data, meta), |sent| sent as i32),
+        )
     }
 
     fn sendto_reply(
@@ -850,16 +1093,24 @@ impl Net {
         addr: SocketAddr,
         inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
     ) -> Vec<u8> {
-        let udp = match self.table().meta(fd) {
-            Ok(meta) => meta.udp,
+        let sock = match self.table.get(fd) {
+            Ok(sock) => sock,
             Err(e) => return int_reply(-e),
         };
-        if !udp {
+        let meta = lock(&sock).meta;
+        if !meta.udp {
             return self.send_reply(fd, data, inbox);
         }
-        self.authorized_reply(addr, true, inbox, move |net| {
-            ret(net.sendto_allowed(fd, &data, addr), |sent| sent as i32)
-        })
+        let data = Arc::new(data);
+        let checked = data.clone();
+        self.authorized_reply(
+            &sock,
+            Some((addr, true)),
+            true,
+            inbox,
+            move |net| net.check_sendto(&checked, addr),
+            move |net, sock| ret(net.sendto_on(fd, sock, &data, addr), |sent| sent as i32),
+        )
     }
 
     /// Inbound policy (bind).  Ephemeral binds (port 0) are always
@@ -910,7 +1161,7 @@ impl Net {
         if af == AddressFamily::INET6 {
             let _ = sockopt::set_ipv6_v6only(&sock, false);
         }
-        self.table()
+        self.table
             .insert(sock, ty == SocketType::DGRAM, Some((af, proto)))
     }
 
@@ -927,34 +1178,46 @@ impl Net {
     /// host's.  Datagram sockets are bound where the guest asks.
     fn bind(&self, fd: i32, addr: SocketAddr) -> Res<()> {
         self.allow_bind(&addr)?;
-        let mut tbl = self.table();
+        let sock = self.table.get(fd)?;
+        // Taken before any socket lock: `guest_port_taken` snapshots the map
+        // and locks other sockets one at a time, with no socket lock nested
+        // across `SocketTable::inner` or another socket.
+        let unique = self.listen_redirect.map(|_| {
+            self.redirect_binds
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        });
         if let Some(redirect) = self.listen_redirect
-            && !tbl.meta(fd)?.udp
+            && !lock(&sock).meta.udp
         {
-            return Self::bind_redirected(&mut tbl, fd, addr, redirect);
+            let _unique = unique;
+            return self.bind_redirected(&sock, fd, addr, redirect);
         }
-        net::bind(tbl.get(fd)?, &addr).map_err(from_rustix)?;
-        let socket = tbl.entry_mut(fd)?;
-        socket.meta.bound = Some(addr);
-        socket.registration = None;
+        drop(unique);
+        let mut s = lock(&sock);
+        net::bind(&s.handle, &addr).map_err(from_rustix)?;
+        s.meta.bound = Some(addr);
+        s.registration = None;
         self.waiter.wake();
         Ok(())
     }
 
     /// [`Self::bind`] of a stream socket under a listen redirect.
     fn bind_redirected(
-        tbl: &mut SocketTable,
+        &self,
+        sock: &SocketRef,
         fd: i32,
         addr: SocketAddr,
         redirect: IpAddr,
     ) -> Res<()> {
-        let meta = tbl.meta(fd)?;
+        let mut s = lock(sock);
+        let meta = s.meta;
         // An accepted connection, or a socket bound already (by an earlier
         // bind, or by a connect): Linux refuses to bind it again.
         let Some((af, _)) = meta.origin else {
             return Err(errno::EINVAL);
         };
-        if meta.guest.is_some() || local_port(tbl.get(fd)?) != 0 {
+        if meta.guest.is_some() || local_port(&s.handle) != 0 {
             return Err(errno::EINVAL);
         }
         // What the host would refuse at a bind that is not made yet.
@@ -963,35 +1226,42 @@ impl Net {
             (true, SocketAddr::V4(_)) => return Err(errno::EINVAL),
             _ => {}
         }
-        let guest = if addr.port() == 0 {
-            let port = tbl.bind_at_redirect(fd, af, redirect)?;
-            GuestBind {
+        if addr.port() == 0 {
+            let port = s.bind_at_redirect(af, redirect)?;
+            s.meta.guest = Some(GuestBind {
                 addr: SocketAddr::new(addr.ip(), port),
                 host_bound: true,
-            }
-        } else {
-            if tbl.guest_port_taken(fd, addr.port()) {
-                return Err(errno::EADDRINUSE);
-            }
-            GuestBind {
-                addr,
-                host_bound: false,
-            }
-        };
-        tbl.set_guest(fd, Some(guest));
+            });
+            return Ok(());
+        }
+        drop(s);
+        if self.table.guest_port_taken(fd, addr.port()) {
+            return Err(errno::EADDRINUSE);
+        }
+        let mut s = lock(sock);
+        if s.revoked() {
+            return Err(errno::EBADF);
+        }
+        if s.meta.guest.is_some() || local_port(&s.handle) != 0 {
+            return Err(errno::EINVAL);
+        }
+        s.meta.guest = Some(GuestBind {
+            addr,
+            host_bound: false,
+        });
         Ok(())
     }
 
     fn listen(&self, fd: i32, backlog: i32) -> Res<()> {
-        let mut tbl = self.table();
+        let sock = self.table.get(fd)?;
+        let mut s = lock(&sock);
         if let Some(redirect) = self.listen_redirect {
-            Self::redirect_listener(&mut tbl, fd, redirect)?;
+            Self::redirect_listener(&mut s, redirect)?;
         }
-        net::listen(tbl.get(fd)?, backlog).map_err(from_rustix)?;
-        let socket = tbl.entry_mut(fd)?;
-        if !socket.meta.listening {
-            socket.registration = None;
-            socket.meta.listening = true;
+        net::listen(&s.handle, backlog).map_err(from_rustix)?;
+        if !s.meta.listening {
+            s.registration = None;
+            s.meta.listening = true;
             self.waiter.wake();
         }
         Ok(())
@@ -1002,8 +1272,8 @@ impl Net {
     /// to a port of its choosing (which the guest keeps seeing), or one
     /// it never bound, which Linux gives a port of its own at `listen`
     /// (the port the host picks).
-    fn redirect_listener(tbl: &mut SocketTable, fd: i32, redirect: IpAddr) -> Res<()> {
-        let meta = tbl.meta(fd)?;
+    fn redirect_listener(s: &mut Socket, redirect: IpAddr) -> Res<()> {
+        let meta = s.meta;
         // A datagram socket or an accepted connection: the host's listen
         // refuses it.
         let (false, Some((af, _))) = (meta.udp, meta.origin) else {
@@ -1012,17 +1282,17 @@ impl Net {
         let guest = match meta.guest {
             Some(g) if g.host_bound => return Ok(()),
             Some(g) => {
-                tbl.bind_at_redirect(fd, af, redirect)?;
+                s.bind_at_redirect(af, redirect)?;
                 g.addr
             }
             None => {
                 // Bound by a connect, even one that failed, at the address
                 // the guest chose for its source: not where a listener may
                 // be, and not movable.
-                if local_port(tbl.get(fd)?) != 0 {
+                if local_port(&s.handle) != 0 {
                     return Err(errno::EINVAL);
                 }
-                let port = tbl.bind_at_redirect(fd, af, redirect)?;
+                let port = s.bind_at_redirect(af, redirect)?;
                 let any: IpAddr = if af == AddressFamily::INET6 {
                     Ipv6Addr::UNSPECIFIED.into()
                 } else {
@@ -1031,28 +1301,22 @@ impl Net {
                 SocketAddr::new(any, port)
             }
         };
-        tbl.set_guest(
-            fd,
-            Some(GuestBind {
-                addr: guest,
-                host_bound: true,
-            }),
-        );
+        s.meta.guest = Some(GuestBind {
+            addr: guest,
+            host_bound: true,
+        });
         Ok(())
     }
 
     fn accept(&self, fd: i32) -> Res<(i32, Option<SocketAddr>)> {
-        let mut tbl = self.table();
-        let buffered = tbl
-            .entry_mut(fd)?
-            .registration
-            .as_mut()
-            .and_then(AsyncSocket::take_accepted);
+        let sock = self.table.get(fd)?;
+        let mut s = lock(&sock);
+        let buffered = s.registration.as_mut().and_then(AsyncSocket::take_accepted);
         let (conn, peer) = match buffered {
             Some(accepted) => accepted.map_err(|e| errno::from_io(&e))?,
             None => {
                 let (conn, peer) =
-                    net::acceptfrom_with(tbl.get(fd)?, socket_flags()).map_err(from_rustix)?;
+                    net::acceptfrom_with(&s.handle, socket_flags()).map_err(from_rustix)?;
                 (conn, peer.and_then(|a| SocketAddr::try_from(a).ok()))
             }
         };
@@ -1062,7 +1326,7 @@ impl Net {
         // A connection to a redirected listener is on the guest's port, at
         // the address the guest bound, or, if it bound the unspecified
         // address, at the one the host accepted it on, as on Linux.
-        let guest = match tbl.meta(fd)?.guest {
+        let guest = match s.meta.guest {
             Some(g) => {
                 let local = net::getsockname(&conn).map_err(from_rustix)?;
                 let local = SocketAddr::try_from(local).map_err(|_| errno::EAFNOSUPPORT)?;
@@ -1078,11 +1342,16 @@ impl Net {
             }
             None => None,
         };
+        // Drop the listener's per-socket lock before acquiring the map write
+        // lock in `insert` so `SocketTable::inner` and `Mutex<Socket>` are
+        // never nested in either direction.
+        drop(s);
         // No peer is recorded: only a socket the guest itself aimed at port
         // 53 carries its DNS questions, and a remote client may pick any
         // source port, 53 included.
-        let conn = tbl.insert(conn, false, None)?;
-        tbl.set_guest(conn, guest);
+        let conn = self.table.insert(conn, false, None)?;
+        let accepted = self.table.get(conn)?;
+        lock(&accepted).meta.guest = guest;
         Ok((conn, peer))
     }
 
@@ -1094,7 +1363,7 @@ impl Net {
     /// embedder's thread for as long as the peer took: up to the OS's SYN
     /// retry timeout, about two minutes on Linux.
     fn connect(&self, fd: i32, addr: SocketAddr) -> Res<()> {
-        let meta = self.table().meta(fd)?;
+        let meta = self.table.meta(fd)?;
         // UDP connect sends nothing.  libc also uses it to discover address
         // families and source addresses; check its destination at each send.
         if !meta.udp {
@@ -1104,11 +1373,19 @@ impl Net {
     }
 
     fn connect_allowed(&self, fd: i32, addr: SocketAddr) -> Res<()> {
+        let sock = self.table.get(fd)?;
+        self.connect_on(fd, &sock, addr)
+    }
+
+    fn connect_on(&self, _fd: i32, sock: &SocketRef, addr: SocketAddr) -> Res<()> {
+        let mut s = lock(sock);
+        if s.revoked() {
+            return Err(errno::EBADF);
+        }
         #[cfg(target_vendor = "apple")]
-        let meta = self.table().meta(fd)?;
-        let mut tbl = self.table();
+        let meta = s.meta;
         {
-            let sock = tbl.get(fd)?;
+            let sock = &s.handle;
             // Linux answers a second connect on a connected stream socket
             // with EISCONN; say so here, since nothing calls connect(2)
             // again on the host socket to make the OS observe the
@@ -1121,22 +1398,22 @@ impl Net {
         }
         // A client that chose its source address under a listen redirect
         // (see `bind`): it is bound now, where it asked.
-        if let Some(g) = tbl.meta(fd)?.guest
+        if let Some(g) = s.meta.guest
             && !g.host_bound
         {
-            net::bind(tbl.get(fd)?, &g.addr).map_err(from_rustix)?;
-            tbl.set_guest(fd, None);
-            tbl.entry_mut(fd)?.meta.bound = Some(g.addr);
+            net::bind(&s.handle, &g.addr).map_err(from_rustix)?;
+            s.meta.guest = None;
+            s.meta.bound = Some(g.addr);
         }
         // Linux lets a datagram socket be connected again, to a new peer;
         // macOS answers EISCONN, so a fresh socket takes the new peer.
         #[cfg(target_vendor = "apple")]
         if meta.udp && meta.peer.is_some() {
-            let result = tbl.reconnect(fd, addr);
+            let result = s.reconnect(addr);
             self.waiter.wake();
             return result;
         }
-        let r = match net::connect(tbl.get(fd)?, &addr) {
+        let r = match net::connect(&s.handle, &addr) {
             Ok(()) => Ok(()),
             Err(Errno::INPROGRESS) | Err(Errno::WOULDBLOCK) => Err(errno::EINPROGRESS),
             Err(e) => Err(from_rustix(e)),
@@ -1145,15 +1422,14 @@ impl Net {
         // at port 53 they are DNS questions, checked by name in `send`.  A
         // connect that failed leaves the socket's association as it was.
         if r.is_ok() || r == Err(errno::EINPROGRESS) {
-            let socket = tbl.entry_mut(fd)?;
-            socket.meta.peer = Some(addr);
+            s.meta.peer = Some(addr);
             // Winsock address context on a duplicated handle can predate
             // connect. Recreate the reactor handle after the state change.
-            socket.registration = None;
+            s.registration = None;
             self.waiter.wake();
             // An outbound connection's source address is the host's, not
             // the wildcard the guest bound before it.
-            tbl.set_guest(fd, None);
+            s.meta.guest = None;
         }
         r
     }
@@ -1164,9 +1440,10 @@ impl Net {
     /// `getaddrinfo` relies on it to probe every candidate through one IPv6
     /// socket.  A stream socket has no association to dissolve this way.
     fn disconnect(&self, fd: i32) -> Res<()> {
-        let mut tbl = self.table();
+        let sock = self.table.get(fd)?;
+        let mut s = lock(&sock);
         {
-            let sock = tbl.get(fd)?;
+            let sock = &s.handle;
             if sockopt::socket_type(sock) != Ok(SocketType::DGRAM) {
                 return Err(errno::EOPNOTSUPP);
             }
@@ -1175,13 +1452,12 @@ impl Net {
         }
         #[cfg(target_vendor = "apple")]
         {
-            let result = tbl.renew(fd);
+            let result = s.renew();
             self.waiter.wake();
             result?;
         }
-        let socket = tbl.entry_mut(fd)?;
-        socket.meta.peer = None;
-        socket.registration = None;
+        s.meta.peer = None;
+        s.registration = None;
         self.waiter.wake();
         Ok(())
     }
@@ -1190,7 +1466,7 @@ impl Net {
         // A DNS question on a socket connected to port 53: the name is
         // checked here, where it still is one (see `NetworkPolicy::allows_query`),
         // with the table unlocked, as the check may ask the embedder's filter.
-        let meta = self.table().meta(fd)?;
+        let meta = self.table.meta(fd)?;
         if meta.udp
             && let Some(peer) = meta.peer
         {
@@ -1199,7 +1475,9 @@ impl Net {
         self.send_allowed(fd, data, meta)
     }
 
-    fn send_allowed(&self, fd: i32, data: &[u8], meta: SockMeta) -> Res<usize> {
+    /// The policy's verdict on a DNS question sent to port 53; this may
+    /// ask the embedder's filter, so it is never called under a lock.
+    fn check_send(&self, data: &[u8], meta: SockMeta) -> Res<()> {
         if meta.peer.is_some_and(|p| p.port() == 53)
             && !self
                 .policy
@@ -1208,27 +1486,40 @@ impl Net {
         {
             return Err(errno::EACCES);
         }
-        let mut tbl = self.table();
+        Ok(())
+    }
+
+    fn send_allowed(&self, fd: i32, data: &[u8], meta: SockMeta) -> Res<usize> {
+        self.check_send(data, meta)?;
+        let sock = self.table.get(fd)?;
+        self.send_on(fd, &sock, data, meta)
+    }
+
+    fn send_on(&self, fd: i32, sock: &SocketRef, data: &[u8], meta: SockMeta) -> Res<usize> {
+        let mut s = lock(sock);
+        if s.revoked() {
+            return Err(errno::EBADF);
+        }
         // Checked for the peer it had then; one connected since is not.
-        if tbl.meta(fd)?.peer != meta.peer {
+        if s.meta.peer != meta.peer {
             return Err(errno::EACCES);
         }
-        let result = match self.socket_io(&mut tbl, fd)? {
+        let result = match self.socket_io(&mut s, fd)? {
             Some(AsyncSocketIo::Stream(io)) => Some(io.try_write(data)),
             Some(AsyncSocketIo::Datagram(io)) => Some(io.try_send(data)),
             _ => None,
         };
         let r = immediate_io(result, || {
-            net::send(tbl.get(fd)?, data, send_flags()).map_err(from_rustix)
+            net::send(&s.handle, data, send_flags()).map_err(from_rustix)
         });
-        tbl.note_send(fd, &r)?;
-        drop(tbl);
+        s.note_send(&r);
+        drop(s);
         self.waiter.wake();
         r
     }
 
     fn sendto(&self, fd: i32, data: &[u8], addr: SocketAddr) -> Res<usize> {
-        let udp = self.table().meta(fd)?.udp;
+        let udp = self.table.meta(fd)?.udp;
         // A stream socket sends to its peer whatever address sendto names
         // (Linux and Windows ignore it), so checking `addr` would check the
         // wrong destination: a guest connected to a resolver on port 53
@@ -1241,29 +1532,43 @@ impl Net {
         self.sendto_allowed(fd, data, addr)
     }
 
-    fn sendto_allowed(&self, fd: i32, data: &[u8], addr: SocketAddr) -> Res<usize> {
-        let udp = self.table().meta(fd)?.udp;
-        // A DNS question sent unconnected: the same name check as `send`.
+    /// A DNS question sent unconnected: the same name check as `send`.
+    fn check_sendto(&self, data: &[u8], addr: SocketAddr) -> Res<()> {
         if addr.port() == 53
             && !self
                 .policy
                 .as_ref()
-                .is_some_and(|p| p.allows_query(dns_message(data, udp)))
+                .is_some_and(|p| p.allows_query(dns_message(data, true)))
         {
             return Err(errno::EACCES);
         }
+        Ok(())
+    }
+
+    fn sendto_allowed(&self, fd: i32, data: &[u8], addr: SocketAddr) -> Res<usize> {
+        self.check_sendto(data, addr)?;
+        let sock = self.table.get(fd)?;
+        self.sendto_on(fd, &sock, data, addr)
+    }
+
+    fn sendto_on(&self, fd: i32, sock: &SocketRef, data: &[u8], addr: SocketAddr) -> Res<usize> {
+        let mut s = lock(sock);
+        if s.revoked() {
+            return Err(errno::EBADF);
+        }
+        let udp = s.meta.udp;
         // macOS refuses sendto() on a connected socket (EISCONN) even to its
         // own peer, which Linux accepts.
         #[cfg(target_vendor = "apple")]
         {
-            let meta = self.table().meta(fd)?;
+            let meta = s.meta;
             if udp && meta.peer == Some(addr) {
-                return self.send_allowed(fd, data, meta);
+                drop(s);
+                return self.send_on(fd, sock, data, meta);
             }
         }
-        let mut tbl = self.table();
         let result = if udp {
-            match self.socket_io(&mut tbl, fd)? {
+            match self.socket_io(&mut s, fd)? {
                 Some(AsyncSocketIo::Datagram(io)) => Some(io.try_send_to(data, addr)),
                 _ => None,
             }
@@ -1271,10 +1576,10 @@ impl Net {
             None
         };
         let r = immediate_io(result, || {
-            net::sendto(tbl.get(fd)?, data, send_flags(), &addr).map_err(from_rustix)
+            net::sendto(&s.handle, data, send_flags(), &addr).map_err(from_rustix)
         });
-        tbl.note_send(fd, &r)?;
-        drop(tbl);
+        s.note_send(&r);
+        drop(s);
         self.waiter.wake();
         r
     }
@@ -1285,15 +1590,16 @@ impl Net {
     /// ([`RECVFROM_HDR`]); the guest asks for at most that anyway.
     fn recvfrom(&self, fd: i32, len: usize) -> Res<(Vec<u8>, Option<SocketAddr>)> {
         let mut buf = vec![0u8; len.min(HOST_CALL_MAX - RECVFROM_HDR)];
-        let mut tbl = self.table();
-        let result = match self.socket_io(&mut tbl, fd)? {
+        let sock = self.table.get(fd)?;
+        let mut s = lock(&sock);
+        let result = match self.socket_io(&mut s, fd)? {
             Some(AsyncSocketIo::Stream(io)) => Some(io.try_read(&mut buf).map(|n| (n, None))),
             Some(AsyncSocketIo::Datagram(io)) => {
                 Some(io.try_recv_from(&mut buf).map(|(n, from)| (n, Some(from))))
             }
             _ => None,
         };
-        let fd = tbl.get(fd)?;
+        let fd = &s.handle;
         let result = immediate_io(result, || {
             net::recvfrom(fd, &mut buf[..], RecvFlags::empty())
                 .map(|(n, _, from)| (n, from.and_then(|a| SocketAddr::try_from(a).ok())))
@@ -1315,7 +1621,7 @@ impl Net {
             }
             Err(e) => return Err(e),
         };
-        drop(tbl);
+        drop(s);
         buf.truncate(n);
         // A DNS answer: under an allow list, the addresses it gives for a
         // listed name are recorded, so the connect that follows is known.
@@ -1331,20 +1637,23 @@ impl Net {
             SHUT_WR => Shutdown::Write,
             _ => Shutdown::Both,
         };
-        net::shutdown(self.table().get(fd)?, how).map_err(from_rustix)
+        let sock = self.table.get(fd)?;
+        let s = lock(&sock);
+        net::shutdown(&s.handle, how).map_err(from_rustix)
     }
 
     fn close(&self, fd: i32) -> Res<()> {
-        let result = self.table().remove(fd).map(drop);
+        let result = self.table.remove(fd).map(drop);
         self.waiter.wake();
         result
     }
 
     fn peer_addr(&self, fd: i32) -> Res<SocketAddr> {
-        let tbl = self.table();
+        let sock = self.table.get(fd)?;
+        let s = lock(&sock);
         // Setup operations use this handle; a reactor duplicate may have
         // older Winsock address context even though it shares the transport.
-        net::getpeername(tbl.get(fd)?)
+        net::getpeername(&s.handle)
             .map_err(from_rustix)?
             .and_then(|a| SocketAddr::try_from(a).ok())
             .ok_or(errno::ENOTCONN)
@@ -1353,11 +1662,12 @@ impl Net {
     /// The socket's address: under a listen redirect, the one the guest
     /// bound rather than the host's.
     fn local_addr(&self, fd: i32) -> Res<SocketAddr> {
-        let tbl = self.table();
-        if let Some(g) = tbl.meta(fd)?.guest {
+        let sock = self.table.get(fd)?;
+        let s = lock(&sock);
+        if let Some(g) = s.meta.guest {
             return Ok(g.addr);
         }
-        let addr = net::getsockname(tbl.get(fd)?).map_err(from_rustix)?;
+        let addr = net::getsockname(&s.handle).map_err(from_rustix)?;
         SocketAddr::try_from(addr).map_err(|_| errno::EAFNOSUPPORT)
     }
 
@@ -1368,13 +1678,16 @@ impl Net {
     /// if no socket of the guest's listens on `port`.  Of two that do (no
     /// redirect, `SO_REUSEPORT` or different addresses), the first made.
     pub(crate) fn listen_addr(&self, port: u16) -> Option<SocketAddr> {
-        let tbl = self.table();
-        let (_, host) = tbl
-            .sockets
-            .iter()
-            .filter(|(_, socket)| socket.meta.listening)
-            .filter_map(|(&fd, socket)| {
-                let host = net::getsockname(tbl.get(fd).ok()?).ok()?;
+        let (_, host) = self
+            .table
+            .all()
+            .into_iter()
+            .filter_map(|(fd, socket)| {
+                let socket = lock(&socket);
+                if !socket.meta.listening {
+                    return None;
+                }
+                let host = net::getsockname(&socket.handle).ok()?;
                 let host = SocketAddr::try_from(host).ok()?;
                 let guest_port = socket.meta.guest.map_or(host.port(), |g| g.addr.port());
                 (guest_port == port).then_some((fd, host))
@@ -1386,9 +1699,10 @@ impl Net {
     /// `getsockopt` for the int-valued options guests actually use.
     /// Anything else is `ENOPROTOOPT`.
     fn getsockopt(&self, fd: i32, level: i32, name: i32) -> Res<i32> {
-        let tbl = self.table();
-        let listening = tbl.meta(fd)?.listening;
-        let fd = tbl.get(fd)?;
+        let sock = self.table.get(fd)?;
+        let s = lock(&sock);
+        let listening = s.meta.listening;
+        let fd = &s.handle;
         let as_i32 = |v: usize| i32::try_from(v).unwrap_or(i32::MAX);
         let secs = |d: Duration| i32::try_from(d.as_secs()).unwrap_or(i32::MAX);
         let r: Result<i32, Errno> = match (level, name) {
@@ -1444,8 +1758,9 @@ impl Net {
 
     /// `setsockopt` counterpart of [`Self::getsockopt`].
     fn setsockopt(&self, fd: i32, level: i32, name: i32, value: i32) -> Res<()> {
-        let tbl = self.table();
-        let fd = tbl.get(fd)?;
+        let sock = self.table.get(fd)?;
+        let s = lock(&sock);
+        let fd = &s.handle;
         let on = value != 0;
         let size = usize::try_from(value).unwrap_or(0);
         let secs = Duration::from_secs(u64::try_from(value).unwrap_or(0));
@@ -1498,18 +1813,37 @@ impl Net {
     /// count and the revents per entry; an fd the guest does not own
     /// reports `POLLNVAL`.
     fn poll(&self, entries: &[(i32, i16)], timeout_ms: i32) -> (i32, Vec<i16>) {
-        let mut tbl = self.table();
+        let _poll_guard = self.table.op_guard();
         let mut revents = vec![0i16; entries.len()];
-        let mut fds = Vec::with_capacity(entries.len());
+        // Each socket is locked alone and briefly: the wait itself runs on
+        // duplicates of the handles, with no lock held, so a wait on one
+        // vCPU never stalls another's calls on the same sockets.
+        let mut handles = Vec::with_capacity(entries.len());
         let mut index = Vec::with_capacity(entries.len());
         let mut invalid = 0i32;
+        let mut buffered = false;
+        let mut seqs = vec![0u64; entries.len()];
         for (i, &(fd, events)) in entries.iter().enumerate() {
-            match tbl.get(fd) {
-                Ok(s) => {
-                    fds.push(PollFd::new(s, poll_flags(events)));
+            let dup = match self.table.get(fd) {
+                Ok(sock) => {
+                    let mut s = lock(&sock);
+                    buffered |= events & POLLIN != 0 && s.has_accepted();
+                    s.poll_seq += 1;
+                    seqs[i] = s.poll_seq;
+                    match s.handle.try_clone() {
+                        Ok(h) => Some(h),
+                        // Host descriptor exhaustion is not an invalid guest fd.
+                        Err(_) => return (-errno::EMFILE, revents),
+                    }
+                }
+                Err(_) => None,
+            };
+            match dup {
+                Some(h) => {
+                    handles.push(h);
                     index.push(i);
                 }
-                Err(_) => {
+                None => {
                     revents[i] = POLLNVAL;
                     invalid += 1;
                 }
@@ -1520,9 +1854,6 @@ impl Net {
         // host call would freeze the vCPU and the embedder's thread with no
         // way to interrupt either; waiting is the host's job between
         // entries (see poll_ready), so an indefinite timeout is refused.
-        let buffered = entries.iter().any(|&(fd, events)| {
-            events & POLLIN != 0 && tbl.sockets.get(&fd).is_some_and(Socket::has_accepted)
-        });
         let timeout_ms = if invalid > 0 {
             0
         } else {
@@ -1536,11 +1867,16 @@ impl Net {
             tv_sec: (timeout_ms / 1000) as _,
             tv_nsec: ((timeout_ms % 1000) * 1_000_000) as _,
         };
-        if fds.is_empty() {
+        if handles.is_empty() {
             // Nothing to poll: sleep for the timeout, as Linux does.
             std::thread::sleep(Duration::from_millis(timeout_ms));
             return (invalid, revents);
         }
+        let mut fds: Vec<PollFd<'_>> = handles
+            .iter()
+            .zip(&index)
+            .map(|(h, &i)| PollFd::new(h, poll_flags(entries[i].1)))
+            .collect();
         let mut ready = match rustix::event::poll(&mut fds, Some(&timeout)) {
             Ok(ready) => {
                 for (pfd, &i) in fds.iter().zip(&index) {
@@ -1551,25 +1887,25 @@ impl Net {
             Err(e) => -from_rustix(e),
         };
         drop(fds);
-        if ready >= 0 {
-            for (i, &(fd, events)) in entries.iter().enumerate() {
-                if events & POLLIN != 0 && tbl.sockets.get(&fd).is_some_and(Socket::has_accepted) {
-                    if revents[i] == 0 {
-                        ready += 1;
-                    }
-                    revents[i] |= POLLIN;
-                }
-            }
-        }
         // This is where the guest learns what it must wait for: hostsock
         // asks before every accept/recv/send and, told "not yet", parks
         // the thread on that condition.  Watch the socket for exactly
         // that in the inter-step wait; a condition reported ready (or an
         // error) needs no watching.
         for (i, &(fd, events)) in entries.iter().enumerate() {
-            let Some(socket) = tbl.sockets.get_mut(&fd) else {
+            let Ok(sock) = self.table.get(fd) else {
                 continue;
             };
+            let mut socket = lock(&sock);
+            if ready >= 0 && events & POLLIN != 0 && socket.has_accepted() {
+                if revents[i] == 0 {
+                    ready += 1;
+                }
+                revents[i] |= POLLIN;
+            }
+            if socket.poll_seq != seqs[i] {
+                continue;
+            }
             let err = revents[i] & (POLLERR | POLLHUP | POLLNVAL) != 0;
             if events & POLLIN != 0 {
                 socket
@@ -1582,7 +1918,6 @@ impl Net {
                     .set(PollFlags::OUT, revents[i] & POLLOUT == 0 && !err);
             }
         }
-        drop(tbl);
         self.waiter.wake();
         (ready, revents)
     }
@@ -1591,39 +1926,42 @@ impl Net {
     /// is discarded by an in-place restore; the restored guest re-creates
     /// the sockets it holds on its resume entry.
     pub(crate) fn reset(&self) {
-        let mut tbl = self.table();
-        tbl.sockets.clear();
-        drop(tbl);
+        self.table.clear();
         self.waiter.wake();
     }
 
     /// Whether the guest is parked on any socket: something the
     /// inter-step wait could wake it for.
     pub(crate) fn has_waitable(&self) -> bool {
-        self.table()
-            .sockets
-            .values()
-            .any(|s| !s.interests.is_empty())
+        self.table
+            .all()
+            .into_iter()
+            .any(|(_, s)| !lock(&s).interests.is_empty())
     }
 
     fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         self.waiter.register(cx.waker());
-        let mut table = self.table();
-        let mut sockets = table
-            .sockets
-            .values_mut()
-            .filter(|s| !s.interests.is_empty())
-            .peekable();
-        if sockets.peek().is_none() {
+        let sockets: Vec<_> = self
+            .table
+            .all()
+            .into_iter()
+            .filter(|(_, s)| !lock(s).interests.is_empty())
+            .collect();
+        if sockets.is_empty() {
             return Poll::Ready(Ok(()));
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(std::io::Error::other)?
             .id();
         // Every poll is non-blocking; registrations cannot outlive or race
-        // replacement of their owning entry while the table is locked.
-        for socket in sockets {
+        // replacement of their owning entry while its lock is held.
+        for (_, socket) in sockets {
+            let mut socket = lock(&socket);
+            if socket.interests.is_empty() {
+                continue;
+            }
             socket.register(runtime)?;
+            let socket = &mut *socket;
             let registration = socket
                 .registration
                 .as_mut()
@@ -1641,14 +1979,25 @@ impl Net {
     }
 
     pub(crate) fn needs_async_wait(&self) -> bool {
-        self.has_waitable() && !self.async_waiting.load(Ordering::Relaxed)
+        self.has_waitable() && !self.async_waiting.load(Ordering::Acquire)
+    }
+
+    /// True iff zero guest socket descriptors are open, zero socket operations
+    /// are in flight, and zero asynchronous readiness waiters are active.
+    pub(crate) fn is_quiesced(&self) -> bool {
+        !self.async_waiting.load(Ordering::Acquire) && self.table.is_quiesced()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_enabled(&self) -> bool {
+        self.policy.is_some()
     }
 
     fn wait_reply(self: &Arc<Self>, inbox: &Arc<Mutex<crate::async_calls::Inbox>>) -> Vec<u8> {
         if !self.has_waitable() {
             return int_reply(0);
         }
-        if self.async_waiting.swap(true, Ordering::Relaxed) {
+        if self.async_waiting.swap(true, Ordering::AcqRel) {
             tracing::warn!("duplicate asynchronous network wait");
             return int_reply(-errno::EBUSY);
         }
@@ -2050,7 +2399,9 @@ impl Net {
                 let net = self.clone();
                 let cleanup_net = self.clone();
                 let profile = profile.clone();
+                let op_guard = self.table.op_guard();
                 let reply = async move {
+                    let _op_guard = op_guard;
                     let (reply, fd) =
                         profile.time(request.profile_label(), || request.execute(&net));
                     if creates_socket && let Some(owned) = owned {
@@ -2090,6 +2441,9 @@ impl Net {
 /// which ports `net_bind` accepts) and the socket table the closures
 /// share; the caller keeps its own handle for the inter-step wait of the
 /// cooperative step model.
+/// Under SMP, several vCPUs call the quick, internally synchronized `net_*`
+/// functions at once, so those are registered without Hyperlight's
+/// per-function lock; otherwise registration is unchanged.
 pub(crate) fn register(
     target: &mut impl Registerable,
     net: &Arc<Net>,
@@ -2219,10 +2573,12 @@ pub(crate) fn register(
     let prof = profile.clone();
     target.register_host_function(
         "net_send",
-        move |fd: i32, data: Vec<u8>| -> hyperlight_host::Result<i32> {
-            let _profile = prof.host("net_send");
-            Ok(ret(n.send(fd, &data), |sent| sent as i32))
-        },
+        crate::concurrent_host_fn!(
+            move |fd: i32, data: Vec<u8>| -> hyperlight_host::Result<i32> {
+                let _profile = prof.host("net_send");
+                Ok(ret(n.send(fd, &data), |sent| sent as i32))
+            }
+        ),
     )?;
 
     // net_sendto(fd, data, family, addr, port) -> bytes_sent or -errno
@@ -2230,18 +2586,18 @@ pub(crate) fn register(
     let prof = profile.clone();
     target.register_host_function(
         "net_sendto",
-        move |fd: i32,
-              data: Vec<u8>,
-              family: i32,
-              addr: String,
-              port: i32|
+        crate::concurrent_host_fn!(move |fd: i32,
+                                         data: Vec<u8>,
+                                         family: i32,
+                                         addr: String,
+                                         port: i32|
               -> hyperlight_host::Result<i32> {
             let _profile = prof.host("net_sendto");
             let Some(sa) = parse_addr(family, &addr, port) else {
                 return Ok(-errno::EINVAL);
             };
             Ok(ret(n.sendto(fd, &data, sa), |sent| sent as i32))
-        },
+        }),
     )?;
 
     // net_recvfrom(fd, len) -> [i32 len | packed src addr | data]
@@ -2249,11 +2605,13 @@ pub(crate) fn register(
     let prof = profile.clone();
     target.register_host_function(
         "net_recvfrom",
-        move |fd: i32, len: i32| -> hyperlight_host::Result<Vec<u8>> {
-            let _profile = prof.host("net_recvfrom");
-            let len = usize::try_from(len).unwrap_or(0);
-            Ok(recv_result(n.recvfrom(fd, len)))
-        },
+        crate::concurrent_host_fn!(
+            move |fd: i32, len: i32| -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("net_recvfrom");
+                let len = usize::try_from(len).unwrap_or(0);
+                Ok(recv_result(n.recvfrom(fd, len)))
+            }
+        ),
     )?;
 
     // net_shutdown(fd, how) -> 0 or -errno
@@ -2340,7 +2698,9 @@ pub(crate) fn register(
     let prof = profile.clone();
     target.register_host_function(
         "net_poll",
-        move |pollfds: Vec<u8>, timeout_ms: i32| -> hyperlight_host::Result<Vec<u8>> {
+        crate::concurrent_host_fn!(move |pollfds: Vec<u8>,
+                                         timeout_ms: i32|
+              -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host("net_poll");
             let entries: Vec<(i32, i16)> = pollfds
                 .as_chunks::<8>()
@@ -2367,7 +2727,7 @@ pub(crate) fn register(
                 buf.extend(r.to_le_bytes());
             }
             Ok(buf)
-        },
+        }),
     )?;
 
     Ok(())
@@ -2447,10 +2807,11 @@ mod tests {
     }
 
     fn registrations(net: &Net) -> HashMap<i32, (tokio::runtime::Id, RawFd)> {
-        net.table()
-            .sockets
-            .iter()
-            .filter_map(|(&fd, s)| {
+        net.table
+            .all()
+            .into_iter()
+            .filter_map(|(fd, s)| {
+                let s = lock(&s);
                 let registered = s.registration.as_ref()?;
                 let handle = match &registered.io {
                     AsyncSocketIo::Stream(io) => io.as_fd(),
@@ -2463,8 +2824,9 @@ mod tests {
     }
 
     fn cached_readable(net: &Net, fd: i32) -> Option<std::io::Result<()>> {
-        let table = net.table();
-        match &table.sockets[&fd].registration.as_ref().unwrap().io {
+        let sock = net.table.get(fd).unwrap();
+        let sock = lock(&sock);
+        match &sock.registration.as_ref().unwrap().io {
             AsyncSocketIo::Stream(io) => io.readable().now_or_never(),
             AsyncSocketIo::Datagram(io) => io.readable().now_or_never(),
             AsyncSocketIo::Listener { .. } => panic!("expected a stream or datagram"),
@@ -2483,8 +2845,67 @@ mod tests {
         net.socket(AF_INET, SOCK_STREAM, 0).unwrap()
     }
 
+    /// `operation` run through the policy as a call on a fresh socket.
+    fn reply_for(
+        net: &Arc<Net>,
+        addr: SocketAddr,
+        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        operation: impl FnOnce(&Net) -> i32 + Send + 'static,
+    ) -> Vec<u8> {
+        let sock = net.table.get(udp(net)).unwrap();
+        net.authorized_reply(
+            &sock,
+            Some((addr, true)),
+            true,
+            inbox,
+            |_| Ok(()),
+            move |net, _| operation(net),
+        )
+    }
+
     fn udp(net: &Net) -> i32 {
         net.socket(AF_INET, SOCK_DGRAM, 0).unwrap()
+    }
+
+    /// A wait in `net_poll` on one vCPU holds no lock, so calls on the same
+    /// and other sockets from another vCPU proceed meanwhile; fds are never
+    /// reused while live and closing during a wait is safe.
+    #[test]
+    fn a_poll_wait_does_not_block_other_calls() {
+        let net = open_net();
+        let idle = udp(&net);
+        net.bind(idle, loopback(0)).unwrap();
+        let waiter = {
+            let net = net.clone();
+            std::thread::spawn(move || net.poll(&[(idle, POLLIN)], 500))
+        };
+        std::thread::sleep(Duration::from_millis(50));
+        let start = std::time::Instant::now();
+        let other = udp(&net);
+        net.bind(other, loopback(0)).unwrap();
+        assert_ne!(other, idle);
+        assert!(net.local_addr(idle).is_ok());
+        net.close(idle).unwrap();
+        net.close(other).unwrap();
+        assert!(start.elapsed() < Duration::from_millis(300));
+        let (ready, _) = waiter.join().unwrap();
+        assert!(ready >= 0);
+    }
+
+    #[test]
+    fn concurrent_sockets_get_distinct_fds_and_respect_the_limit() {
+        let net = open_net();
+        let fds: Vec<i32> = std::thread::scope(|scope| {
+            (0..4)
+                .map(|_| scope.spawn(|| (0..16).map(|_| udp(&net)).collect::<Vec<_>>()))
+                .collect::<Vec<_>>()
+                .into_iter()
+                .flat_map(|h| h.join().unwrap())
+                .collect()
+        });
+        let unique: std::collections::HashSet<_> = fds.iter().collect();
+        assert_eq!(unique.len(), 64);
+        assert_eq!(net.table.len(), 64);
     }
 
     #[tokio::test]
@@ -2498,7 +2919,7 @@ mod tests {
                 let _peer =
                     std::net::TcpStream::connect(net.local_addr(listener).unwrap()).unwrap();
                 wait(&net, listener, POLLIN);
-                let baseline = net.table().sockets.len();
+                let baseline = net.table.len();
                 let mut engine = PendingCalls::default();
                 engine.inbox.lock().unwrap().negotiated = true;
                 let request = if accept {
@@ -2513,15 +2934,11 @@ mod tests {
                 );
                 assert_eq!(reply[0], 2);
                 let id = u64::from_le_bytes(reply[1..].try_into().unwrap());
-                assert_eq!(
-                    net.table().sockets.len(),
-                    baseline,
-                    "submission must be lazy"
-                );
+                assert_eq!(net.table.len(), baseline, "submission must be lazy");
                 if outcome == "unpolled" {
                     engine.inbox.lock().unwrap().cancel(id);
                     engine.clear();
-                    assert_eq!(net.table().sockets.len(), baseline);
+                    assert_eq!(net.table.len(), baseline);
                     continue;
                 }
                 assert_eq!(
@@ -2531,7 +2948,7 @@ mod tests {
                 let bytes = engine.take_batch();
                 let fd = i32::from_le_bytes(bytes[21..25].try_into().unwrap());
                 assert!(fd >= 0);
-                assert_eq!(net.table().sockets.len(), baseline + 1);
+                assert_eq!(net.table.len(), baseline + 1);
                 match outcome {
                     "cancel" => engine.inbox.lock().unwrap().cancel(id),
                     "clear" => engine.clear(),
@@ -2539,12 +2956,12 @@ mod tests {
                     "deliver" => {
                         engine.delivered();
                         engine.clear();
-                        assert_eq!(net.table().sockets.len(), baseline + 1);
+                        assert_eq!(net.table.len(), baseline + 1);
                         net.close(fd).unwrap();
                     }
                     _ => unreachable!(),
                 }
-                assert_eq!(net.table().sockets.len(), baseline, "{accept} {outcome}");
+                assert_eq!(net.table.len(), baseline, "{accept} {outcome}");
             }
         }
     }
@@ -2580,7 +2997,7 @@ mod tests {
                 poll_fn(|cx| engine.poll_batch(cx)).await.unwrap();
             }
             engine.inbox.lock().unwrap().cancel(id);
-            assert!(!net.table().sockets.contains_key(&fd));
+            assert!(!net.table.contains_key(&fd));
             engine.clear();
         }
     }
@@ -2628,9 +3045,9 @@ mod tests {
         engine.inbox.lock().unwrap().negotiated = true;
         let called = Arc::new(AtomicBool::new(false));
         let operation = called.clone();
-        let reply = net.authorized_reply(
+        let reply = reply_for(
+            &net,
             "192.0.2.1:9".parse().unwrap(),
-            true,
             &engine.inbox,
             move |_| {
                 operation.store(true, Ordering::Relaxed);
@@ -2876,9 +3293,7 @@ mod tests {
     async fn binding_replaces_prebind_registration_and_preserves_local_address() {
         let net = open_net();
         let fd = tcp(&net);
-        net.table()
-            .entry_mut(fd)
-            .unwrap()
+        lock(&net.table.get(fd).unwrap())
             .register(tokio::runtime::Handle::current().id())
             .unwrap();
         assert!(registrations(&net).contains_key(&fd));
@@ -2887,9 +3302,7 @@ mod tests {
         let bound = net.local_addr(fd).unwrap();
         assert_ne!(bound.port(), 0);
         net.listen(fd, 1).unwrap();
-        net.table()
-            .entry_mut(fd)
-            .unwrap()
+        lock(&net.table.get(fd).unwrap())
             .register(tokio::runtime::Handle::current().id())
             .unwrap();
         assert_eq!(net.local_addr(fd).unwrap(), bound);
@@ -2900,9 +3313,7 @@ mod tests {
         let net = open_net();
         let srv = tcp(&net);
         net.bind(srv, loopback(0)).unwrap();
-        net.table()
-            .entry_mut(srv)
-            .unwrap()
+        lock(&net.table.get(srv).unwrap())
             .interests
             .insert(PollFlags::IN);
         let wakes = Arc::new(WakeCount::default());
@@ -2922,7 +3333,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(net.table().sockets[&srv].has_accepted());
+        assert!(lock(&net.table.get(srv).unwrap()).has_accepted());
         assert_eq!(net.accept(srv).unwrap().1, Some(peer.local_addr().unwrap()));
     }
 
@@ -3019,7 +3430,7 @@ mod tests {
                 assert!(old.iter().all(|(fd, s)| s.1 != current[fd].1));
                 for (fd, addr) in sockets.iter_mut().step_by(2) {
                     net.close(*fd).unwrap();
-                    assert!(!net.table().sockets.contains_key(fd));
+                    assert!(!net.table.contains_key(fd));
                     *fd = udp(&net);
                     net.bind(*fd, *addr).unwrap();
                 }
@@ -3051,7 +3462,7 @@ mod tests {
             });
         }
         net.reset();
-        assert!(net.table().sockets.is_empty());
+        assert_eq!(net.table.len(), 0);
         for (_, addr) in sockets {
             let _rebound = std::net::UdpSocket::bind(addr).unwrap();
         }
@@ -3072,7 +3483,7 @@ mod tests {
         assert_eq!(net.allow_outbound(&addr, true), Err(errno::EOPNOTSUPP));
         for cancel in [true, false] {
             let called = calls.clone();
-            let reply = net.authorized_reply(addr, true, &engine.inbox, move |_| {
+            let reply = reply_for(&net, addr, &engine.inbox, move |_| {
                 called.fetch_add(1, Ordering::Relaxed);
                 42
             });
@@ -3120,8 +3531,10 @@ mod tests {
             let reply = net.send_reply(fd, b"blocked".to_vec(), &engine.inbox);
             assert_eq!(reply[0], 2);
             let error = if close {
+                // A call submitted before the close still acts on its own
+                // socket, as it would have inline.
                 net.close(fd).unwrap();
-                errno::EBADF
+                0
             } else {
                 assert_eq!(
                     net.connect_reply(fd, loopback(9), &engine.inbox),
@@ -3136,12 +3549,201 @@ mod tests {
                     .unwrap(),
                 Wake::Calls
             );
-            assert_eq!(&engine.take_batch()[20..], int_reply(-error));
+            let batch = engine.take_batch();
+            if close {
+                assert_ne!(&batch[20..], int_reply(-errno::EBADF));
+                assert_ne!(&batch[20..], int_reply(-errno::EACCES));
+            } else {
+                assert_eq!(&batch[20..], int_reply(-error));
+            }
             engine.delivered();
             if !close {
                 net.close(fd).unwrap();
             }
         }
+    }
+
+    /// A filter whose verdict on port 1 waits for `gate`; others are instant.
+    fn gated_filter(gate: Arc<AtomicBool>) -> NetworkPolicy {
+        use crate::net_policy::{Destination, Filter, NetworkFilter};
+        struct Gated(Arc<AtomicBool>);
+        impl NetworkFilter for Gated {
+            fn allows_name(&self, _: &str) -> bool {
+                true
+            }
+            fn allows(&self, d: &Destination<'_>) -> bool {
+                if d.addr.port() == 1 {
+                    while !self.0.load(Ordering::Relaxed) {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                true
+            }
+        }
+        NetworkPolicy::Filter(Filter::new(Gated(gate)))
+    }
+
+    /// Polls the inbox's pending calls, as the step loop does.
+    fn drive(inbox: Arc<Mutex<crate::async_calls::Inbox>>) -> tokio::task::JoinHandle<()> {
+        tokio::spawn(async move {
+            let mut engine = PendingCalls::new(inbox);
+            while poll_fn(|cx| engine.poll_batch(cx)).await.is_ok() {
+                engine.take_batch();
+                engine.delivered();
+            }
+        })
+    }
+
+    fn submit(
+        net: &Arc<Net>,
+        sock: &SocketRef,
+        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        port: u16,
+        io: impl FnOnce() + Send + 'static,
+    ) {
+        let addr: SocketAddr = format!("192.0.2.1:{port}").parse().unwrap();
+        let reply = net.authorized_reply(
+            sock,
+            Some((addr, true)),
+            true,
+            inbox,
+            |_| Ok(()),
+            move |_, _| {
+                io();
+                0
+            },
+        );
+        assert_eq!(reply[0], 2);
+    }
+
+    #[tokio::test]
+    async fn pending_calls_on_one_socket_run_in_submission_order() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let net = Arc::new(Net::new(gated_filter(gate.clone()), None));
+        let inbox = Arc::new(Mutex::new(crate::async_calls::Inbox::default()));
+        inbox.lock().unwrap().negotiated = true;
+        let sock = net.table.get(udp(&net)).unwrap();
+        let order = Arc::new(Mutex::new(Vec::new()));
+        // The first call's verdict is the slow one; the second's is
+        // instant, yet it must not act first.
+        for (n, port) in [(1, 1), (2, 9)] {
+            let order = order.clone();
+            submit(&net, &sock, &inbox, port, move || {
+                order.lock().unwrap().push(n)
+            });
+        }
+        let driver = drive(inbox);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(order.lock().unwrap().is_empty());
+        gate.store(true, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while order.lock().unwrap().len() < 2 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*order.lock().unwrap(), vec![1, 2]);
+        driver.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_pending_call_never_acts_and_frees_its_turn() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let net = Arc::new(Net::new(gated_filter(gate.clone()), None));
+        let inbox = Arc::new(Mutex::new(crate::async_calls::Inbox::default()));
+        inbox.lock().unwrap().negotiated = true;
+        let sock = net.table.get(udp(&net)).unwrap();
+        let acted = Arc::new(AtomicBool::new(false));
+        for port in [1, 9] {
+            let acted = acted.clone();
+            submit(&net, &sock, &inbox, port, move || {
+                acted.store(true, Ordering::Relaxed)
+            });
+        }
+        let mut engine = PendingCalls::new(inbox);
+        engine.clear();
+        gate.store(true, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        assert!(!acted.load(Ordering::Relaxed));
+        assert!(lock(&sock).turn.idle());
+    }
+
+    #[test]
+    fn clearing_the_table_revokes_calls_authorized_earlier() {
+        let net = open_net();
+        let sock = net.table.get(udp(&net)).unwrap();
+        net.table.clear();
+        assert_eq!(
+            net.sendto_on(3, &sock, b"x", loopback(9)),
+            Err(errno::EBADF)
+        );
+        assert_eq!(net.connect_on(3, &sock, loopback(9)), Err(errno::EBADF));
+    }
+
+    #[test]
+    fn clearing_revokes_a_call_on_a_socket_closed_before() {
+        let net = open_net();
+        let fd = udp(&net);
+        let sock = net.table.get(fd).unwrap();
+        net.close(fd).unwrap();
+        net.table.clear();
+        assert_eq!(
+            net.sendto_on(fd, &sock, b"x", loopback(9)),
+            Err(errno::EBADF)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_dns_name_filter_on_a_stream_send_is_never_taken_inline() {
+        use crate::net_policy::{Destination, Filter, NetworkFilter};
+        struct Slow;
+        impl NetworkFilter for Slow {
+            fn allows_name(&self, _: &str) -> bool {
+                std::thread::sleep(Duration::from_millis(200));
+                true
+            }
+            fn allows(&self, _: &Destination<'_>) -> bool {
+                true
+            }
+        }
+        let net = Arc::new(Net::new(NetworkPolicy::Filter(Filter::new(Slow)), None));
+        let inbox = Arc::new(Mutex::new(crate::async_calls::Inbox::default()));
+        inbox.lock().unwrap().negotiated = true;
+        let fd = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+        net.table.get(fd).unwrap().lock().unwrap().meta.peer = Some(loopback(53));
+        let started = std::time::Instant::now();
+        let reply = net.send_reply(fd, vec![0; 12], &inbox);
+        assert_eq!(reply[0], 2);
+        assert!(started.elapsed() < Duration::from_millis(100));
+    }
+
+    #[tokio::test]
+    async fn a_pending_filter_call_does_not_hold_up_another_socket() {
+        let gate = Arc::new(AtomicBool::new(false));
+        let net = Arc::new(Net::new(gated_filter(gate.clone()), None));
+        let inbox = Arc::new(Mutex::new(crate::async_calls::Inbox::default()));
+        inbox.lock().unwrap().negotiated = true;
+        let a = net.table.get(udp(&net)).unwrap();
+        let b = net.table.get(udp(&net)).unwrap();
+        let done = Arc::new(Mutex::new(Vec::new()));
+        for (name, sock, port) in [("slow", &a, 1), ("fast", &b, 9)] {
+            let done = done.clone();
+            submit(&net, sock, &inbox, port, move || {
+                done.lock().unwrap().push(name)
+            });
+        }
+        let driver = drive(inbox);
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while done.lock().unwrap().is_empty() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(*done.lock().unwrap(), vec!["fast"]);
+        gate.store(true, Ordering::Relaxed);
+        driver.abort();
     }
 
     #[test]
@@ -3172,10 +3774,7 @@ mod tests {
         inbox.lock().unwrap().negotiated = true;
         let net = open_net();
 
-        assert_eq!(
-            net.authorized_reply(loopback(9), true, &inbox, |_| 1),
-            int_reply(1)
-        );
+        assert_eq!(reply_for(&net, loopback(9), &inbox, |_| 1), int_reply(1));
         assert!(!inbox.lock().unwrap().is_pending());
 
         let net = Arc::new(Net::new(
@@ -3185,12 +3784,12 @@ mod tests {
         let fd = udp(&net);
 
         assert_eq!(
-            net.authorized_reply(loopback(9), true, &inbox, |_| panic!("denied")),
+            reply_for(&net, loopback(9), &inbox, |_| panic!("denied")),
             int_reply(-errno::EACCES)
         );
         let addr = "192.0.2.1:9".parse().unwrap();
         assert_eq!(
-            net.authorized_reply(addr, true, &inbox, move |net| {
+            reply_for(&net, addr, &inbox, move |net| {
                 ret(net.connect_allowed(fd, addr), |()| 0)
             })[0],
             2
@@ -3203,6 +3802,45 @@ mod tests {
         );
         assert_eq!(&engine.take_batch()[20..], int_reply(-errno::EBADF));
         engine.delivered();
+    }
+
+    #[tokio::test]
+    async fn a_slow_filter_runs_off_the_submission_path_and_keeps_its_verdict() {
+        use crate::net_policy::{Destination, Filter, NetworkFilter};
+        struct Slow(bool);
+        impl NetworkFilter for Slow {
+            fn allows_name(&self, _: &str) -> bool {
+                true
+            }
+            fn allows(&self, _: &Destination<'_>) -> bool {
+                std::thread::sleep(Duration::from_millis(300));
+                self.0
+            }
+        }
+        let addr: SocketAddr = "192.0.2.1:9".parse().unwrap();
+        for (allow, expected) in [(true, 7), (false, -errno::EACCES)] {
+            let inbox = Arc::new(Mutex::new(crate::async_calls::Inbox::default()));
+            inbox.lock().unwrap().negotiated = true;
+            let net = Arc::new(Net::new(
+                NetworkPolicy::Filter(Filter::new(Slow(allow))),
+                None,
+            ));
+            let started = std::time::Instant::now();
+            let reply = reply_for(&net, addr, &inbox, move |_| {
+                assert!(allow, "refused destinations are never acted on");
+                7
+            });
+            // Submission returns at once with a pending call; only that call waits.
+            assert_eq!(reply[0], 2);
+            assert!(started.elapsed() < Duration::from_millis(150));
+            let mut engine = PendingCalls::new(inbox);
+            assert_eq!(
+                poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
+                Wake::Calls
+            );
+            assert_eq!(&engine.take_batch()[20..], int_reply(expected));
+            engine.delivered();
+        }
     }
 
     #[tokio::test]
@@ -3284,9 +3922,7 @@ mod tests {
             assert_eq!(net.recvfrom(fd, 16).unwrap().0, b"data");
             assert!(wait.now_or_never().unwrap().is_ok());
 
-            net.table()
-                .entry_mut(fd)
-                .unwrap()
+            lock(&net.table.get(fd).unwrap())
                 .interests
                 .insert(PollFlags::OUT);
             tokio::time::timeout(Duration::from_secs(1), wait_network(&net))
@@ -3415,8 +4051,8 @@ mod tests {
             assert_eq!(net.recvfrom(fd, 16).unwrap().0, b"data");
         }
         assert_eq!(registrations(&net).len(), 1);
-        net.table().remove(fd).unwrap();
-        assert!(net.table().sockets.is_empty());
+        net.table.remove(fd).unwrap();
+        assert_eq!(net.table.len(), 0);
     }
 
     #[tokio::test]
@@ -3437,12 +4073,10 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(net.table().sockets[&srv].has_accepted());
+            assert!(lock(&net.table.get(srv).unwrap()).has_accepted());
             // A second wait must not consume another connection or overwrite
             // the first. Its writable interest must not wake spuriously.
-            net.table()
-                .entry_mut(srv)
-                .unwrap()
+            lock(&net.table.get(srv).unwrap())
                 .interests
                 .insert(PollFlags::IN);
             wait_network(&net).await.unwrap();
@@ -3453,7 +4087,7 @@ mod tests {
             net.close(fd).unwrap();
         }
         net.close(srv).unwrap();
-        assert!(net.table().sockets.is_empty());
+        assert_eq!(net.table.len(), 0);
     }
 
     #[tokio::test]
@@ -3469,9 +4103,7 @@ mod tests {
             "{result:?}"
         );
         let (mut peer, _) = listener.accept().unwrap();
-        net.table()
-            .entry_mut(fd)
-            .unwrap()
+        lock(&net.table.get(fd).unwrap())
             .interests
             .insert(PollFlags::OUT);
         tokio::time::timeout(Duration::from_secs(1), wait_network(&net))
@@ -3562,7 +4194,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(net.table().sockets.is_empty());
+            assert_eq!(net.table.len(), 0);
             assert!(!net.has_waitable());
             let _rebound = std::net::UdpSocket::bind(addr).unwrap();
         }
@@ -3582,9 +4214,7 @@ mod tests {
                 .build()
                 .unwrap();
             runtime.block_on(async {
-                net.table()
-                    .entry_mut(srv)
-                    .unwrap()
+                lock(&net.table.get(srv).unwrap())
                     .interests
                     .insert(PollFlags::IN);
                 tokio::time::timeout(Duration::from_secs(1), wait_network(&net))
@@ -3592,7 +4222,7 @@ mod tests {
                     .unwrap()
                     .unwrap();
                 assert_eq!(registrations(&net)[&srv].0, runtime.handle().id());
-                assert!(net.table().sockets[&srv].has_accepted());
+                assert!(lock(&net.table.get(srv).unwrap()).has_accepted());
             });
         }
         assert_eq!(net.poll(&[(srv, POLLIN)], 0), (1, vec![POLLIN]));
@@ -3612,14 +4242,10 @@ mod tests {
                 .is_err()
         );
         {
-            let mut table = net.table();
-            let AsyncSocketIo::Listener { accepted, .. } = &mut table
-                .entry_mut(srv)
-                .unwrap()
-                .registration
-                .as_mut()
-                .unwrap()
-                .io
+            let sock = net.table.get(srv).unwrap();
+            let mut sock = lock(&sock);
+            let AsyncSocketIo::Listener { accepted, .. } =
+                &mut sock.registration.as_mut().unwrap().io
             else {
                 panic!("listener registered as a stream");
             };
@@ -4011,7 +4637,10 @@ mod tests {
         }
         impl NetworkFilter for Probe {
             fn allows_name(&self, _: &str) -> bool {
-                let unlocked = self.net.get().is_some_and(|n| n.table.try_lock().is_ok());
+                let unlocked = self
+                    .net
+                    .get()
+                    .is_some_and(|n| n.table.all().iter().all(|(_, s)| s.try_lock().is_ok()));
                 self.asked_unlocked.store(unlocked, Ordering::SeqCst);
                 true
             }
@@ -4078,8 +4707,21 @@ mod tests {
         assert_eq!(net.sendto(u, b"x", loopback(80)), Err(errno::EACCES));
     }
 
-    #[test]
-    fn restricted_datagram_connect_does_not_authorize_payloads() {
+    /// A reply as the guest finally sees it: a deferred policy check is
+    /// delivered by the call engine rather than returned.
+    async fn settled(reply: Vec<u8>, inbox: &Arc<Mutex<crate::async_calls::Inbox>>) -> Vec<u8> {
+        if reply[0] != 2 {
+            return reply;
+        }
+        let mut engine = PendingCalls::new(inbox.clone());
+        poll_fn(|cx| engine.poll_batch(cx)).await.unwrap();
+        let batch = engine.take_batch();
+        engine.delivered();
+        batch[20..].to_vec()
+    }
+
+    #[tokio::test]
+    async fn restricted_datagram_connect_does_not_authorize_payloads() {
         use crate::net_policy::{BlockList, Destination, Filter, NetworkFilter};
         use std::net::UdpSocket;
 
@@ -4101,6 +4743,7 @@ mod tests {
         for policy in policies {
             let net = Arc::new(Net::new(policy, None));
             let inbox = Arc::new(Mutex::new(crate::async_calls::Inbox::default()));
+            inbox.lock().unwrap().negotiated = true;
             let first = UdpSocket::bind(loopback(0)).unwrap();
             let second = UdpSocket::bind(loopback(0)).unwrap();
             first.set_nonblocking(true).unwrap();
@@ -4111,20 +4754,16 @@ mod tests {
                 net.connect(s, addr).unwrap();
                 assert_eq!(net.connect_reply(s, addr, &inbox), int_reply(0));
                 assert_eq!(net.peer_addr(s).unwrap(), addr);
-                assert_eq!(net.table().meta(s).unwrap().peer, Some(addr));
+                assert_eq!(net.table.meta(s).unwrap().peer, Some(addr));
                 assert!(net.local_addr(s).unwrap().ip().is_loopback());
                 assert_ne!(net.local_addr(s).unwrap().port(), 0);
                 assert_eq!(net.send(s, b"blocked"), Err(errno::EACCES));
                 assert_eq!(net.send(s, b""), Err(errno::EACCES));
                 assert_eq!(net.sendto(s, b"blocked", addr), Err(errno::EACCES));
-                assert_eq!(
-                    net.send_reply(s, b"blocked".to_vec(), &inbox),
-                    int_reply(-errno::EACCES)
-                );
-                assert_eq!(
-                    net.sendto_reply(s, b"blocked".to_vec(), addr, &inbox),
-                    int_reply(-errno::EACCES)
-                );
+                let reply = net.send_reply(s, b"blocked".to_vec(), &inbox);
+                assert_eq!(settled(reply, &inbox).await, int_reply(-errno::EACCES));
+                let reply = net.sendto_reply(s, b"blocked".to_vec(), addr, &inbox);
+                assert_eq!(settled(reply, &inbox).await, int_reply(-errno::EACCES));
                 assert_eq!(net.recvfrom(s, 64), Err(errno::EAGAIN));
             }
             let previous = net.peer_addr(s).unwrap();
@@ -4134,7 +4773,7 @@ mod tests {
 
             net.disconnect(s).unwrap();
             assert_eq!(net.peer_addr(s), Err(errno::ENOTCONN));
-            assert_eq!(net.table().meta(s).unwrap().peer, None);
+            assert_eq!(net.table.meta(s).unwrap().peer, None);
             assert!(net.send(s, b"no peer").is_err());
             let addr = first.local_addr().unwrap();
             assert_eq!(net.sendto(s, b"blocked", addr), Err(errno::EACCES));
@@ -4207,7 +4846,7 @@ mod tests {
                 assert_eq!(net.send(s, b"blocked"), Err(errno::EACCES));
                 net.disconnect(s).unwrap();
             } else {
-                assert_eq!(net.table().meta(s).unwrap().peer, None);
+                assert_eq!(net.table.meta(s).unwrap().peer, None);
                 assert_eq!(net.peer_addr(s), Err(errno::ENOTCONN));
                 assert!(net.send(s, b"no peer").is_err());
             }
@@ -4232,7 +4871,15 @@ mod tests {
                 name == "allowed.test"
             }
             fn allows(&self, _: &Destination<'_>) -> bool {
-                assert!(self.net.get().unwrap().table.try_lock().is_ok());
+                assert!(
+                    self.net
+                        .get()
+                        .unwrap()
+                        .table
+                        .all()
+                        .iter()
+                        .all(|(_, s)| s.try_lock().is_ok())
+                );
                 self.allow.load(Ordering::SeqCst)
             }
         }
@@ -4572,5 +5219,49 @@ mod tests {
         );
         assert_eq!(parse_addr(AF_INET, "nope", 80), None);
         assert_eq!(parse_addr(AF_INET, "127.0.0.1", 70000), None);
+    }
+
+    #[tokio::test]
+    async fn socket_table_quiescence_tracks_open_sockets_waiters_and_batched_ops() {
+        let net = open_net();
+        assert!(net.is_quiesced());
+
+        // Open TCP/UDP sockets flip quiescence false until every descriptor closes.
+        let s1 = tcp(&net);
+        assert!(!net.is_quiesced());
+        let s2 = udp(&net);
+        assert!(!net.is_quiesced());
+        net.close(s1).unwrap();
+        assert!(!net.is_quiesced());
+        net.close(s2).unwrap();
+        assert!(net.is_quiesced());
+
+        // Active async readiness waiter keeps net unquiesced; cancelling and closing restores it.
+        let waiter_fd = udp(&net);
+        net.bind(waiter_fd, loopback(0)).unwrap();
+        net.poll(&[(waiter_fd, POLLIN)], 0);
+        let mut engine = PendingCalls::default();
+        queue_network(&net, &engine);
+        assert!(!net.is_quiesced());
+        engine.clear();
+        assert!(
+            !net.is_quiesced(),
+            "open socket still keeps table unquiesced"
+        );
+        net.close(waiter_fd).unwrap();
+        assert!(net.is_quiesced());
+
+        // Queued batched socket creation holds in_flight even before polling creates the fd.
+        engine.inbox.lock().unwrap().negotiated = true;
+        let reply = net.async_reply(
+            AsyncRequest::Socket(SocketRequest::Socket(AF_INET, SOCK_STREAM, 0)),
+            &engine.inbox,
+            &crate::profile::Profile::new(),
+        );
+        assert_eq!(reply[0], 2);
+        assert_eq!(net.table.len(), 0);
+        assert!(!net.is_quiesced());
+        engine.clear();
+        assert!(net.is_quiesced());
     }
 }
