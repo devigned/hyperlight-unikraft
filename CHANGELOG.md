@@ -6,6 +6,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
+- Linux x86-64 KVM multi-vCPU execution (`2..=8` vCPUs) behind the `smp` and
+  `smp-embedded-guest` features (`SandboxBuilder::vcpus`,
+  `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::from_embedded_smp_cpl0`,
+  `SandboxBuilder::smp_timeout`, `hluk run --cpus`, `run.cpus` in `hluk.toml`,
+  and `hluk run --smp-cpl0`), with two fixed read-only CPIO initrd windows up to
+  71,413,760 bytes, concurrent AP `fs_*` and `net_*` host calls, and explicit
+  1-to-N snapshot refusal (`Error::Vcpus`; see [`docs/smp.md`](docs/smp.md)).
+- Linear 1-to-1 stopped-machine live move (`PausedMachine`,
+  `AppSandbox::pause_kvm_smp`, `AppSandbox::resume_paused_kvm_smp`,
+  `AppSandbox::move_kvm_smp`, `SandboxBuilder::restore_paused_kvm_smp`, and
+  `AppSandbox::is_external_resources_quiesced`) for Linux x86-64 KVM
+  split-irqchip SMP sandboxes (`enable_apicv=N`), gated by external-resource
+  quiescence across `HostFs`, `SocketTable`, and pending async host calls, and
+  supporting in-place recovery of sandboxes cancelled by
+  `InterruptHandle::kill()`.
+- `StdinCanceller` (`AppSandbox::stdin_canceller`), ending in-progress Unix
+  `ReadStdin` waits in 50 ms poll slices (and on `AppSandbox` drop) so host
+  cancellation does not leave a vCPU blocked on standard input.
 - Code coverage (#123): `coverage.yml` measures how much of the library and `hluk` the Rust tests cover, weekly on `main`, running them as tier 1's Linux test job does; `hluk` is measured where the integration tests run it as a program too. The run's page has the summary, per file, and its artifacts an HTML report, per line, and an LCOV file. `ci-report.yml` reports a failed run as it does a failed CI run on `main`. Locally, `just coverage-run` runs the tests instrumented, and `just coverage`, `just coverage-html` or `just coverage-lcov` reports on them (see [`docs/ci.md`](docs/ci.md)).
 - Fuzzing of the host functions a guest calls (#51): three cargo-fuzz targets in `fuzz/` call the `fs_*` and `net_*` host functions as Hyperlight does, with what native code in a guest can send them, calls of the wrong shape included, and read DNS queries and answers as the network policy does. They check that every reply is well formed, with a Linux errno for a failure; that a read-only mount refuses every write, and nothing outside a mount can be read or changed through it; that no connection or datagram leaves under a policy that allows none, and an answer teaches the policy an address only from its resolver; and that a run leaves no file descriptor open. `fuzz.yml` runs each for an hour weekly on `main`, and for five minutes on a pull request that changes them or the code they fuzz; `ci-report.yml` reports a failed weekly run, and the input that failed is kept for the next. Locally, `just fuzz <target>` (see [`fuzz/README.md`](fuzz/README.md)). The library's `fuzzing` feature adds the module the targets use, which is not a stable API.
 - An opt-in async driving release benchmark, including
