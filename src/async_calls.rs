@@ -340,7 +340,7 @@ impl PendingCalls {
         std::mem::take(&mut self.batch)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     fn batch(&self) -> &[u8] {
         &self.batch
     }
@@ -368,7 +368,7 @@ impl PendingCalls {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use futures::{FutureExt, future::poll_fn};
@@ -998,5 +998,213 @@ mod tests {
         assert_eq!(engine.batch_ids, [2]);
         engine.delivered();
         assert!(!engine.is_pending());
+    }
+
+    // ── Inbox & PendingCalls property and Kani verification harnesses ────
+
+    use proptest::strategy::Strategy;
+
+    #[derive(Clone, Debug)]
+    enum ModelAction {
+        SubmitReady(u16),
+        SubmitPending,
+        BindLatestToGuest(u16),
+        CompleteSlot(usize),
+        CancelSlot(usize),
+        PollAndDeliver,
+        Clear,
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_inbox_ids_batch_bounds_and_exact_single_disposition(
+            actions in proptest::collection::vec(
+                proptest::prop_oneof![
+                    (0u16..512).prop_map(ModelAction::SubmitReady),
+                    proptest::strategy::Just(ModelAction::SubmitPending),
+                    (1u16..512).prop_map(ModelAction::BindLatestToGuest),
+                    (0usize..16).prop_map(ModelAction::CompleteSlot),
+                    (0usize..16).prop_map(ModelAction::CancelSlot),
+                    proptest::strategy::Just(ModelAction::PollAndDeliver),
+                    proptest::strategy::Just(ModelAction::Clear),
+                ],
+                1..48,
+            )
+        ) {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            struct TrackedCall {
+                id: u64,
+                tx: Option<futures::channel::oneshot::Sender<Vec<u8>>>,
+                cancelled: Arc<std::sync::atomic::AtomicUsize>,
+                delivered: Arc<std::sync::atomic::AtomicUsize>,
+            }
+
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let mut engine = engine();
+                let mut tracked: Vec<TrackedCall> = Vec::new();
+                let mut last_fresh_host_id: Option<usize> = None;
+
+                for action in actions {
+                    match action {
+                        ModelAction::SubmitReady(len) => {
+                            let c = Arc::new(AtomicUsize::new(0));
+                            let d = Arc::new(AtomicUsize::new(0));
+                            let (c2, d2) = (c.clone(), d.clone());
+                            let payload = vec![0u8; usize::from(len) + 1];
+                            if let Ok(id) = engine.inbox.lock().unwrap().submit_tracked_reply(
+                                async move { Ok(payload) },
+                                move || {
+                                    c2.fetch_add(1, Ordering::SeqCst);
+                                },
+                                move || {
+                                    d2.fetch_add(1, Ordering::SeqCst);
+                                },
+                            ) {
+                                proptest::prop_assert!(id > 0 && id < GUEST_ID_BIT);
+                                last_fresh_host_id = Some(tracked.len());
+                                tracked.push(TrackedCall {
+                                    id,
+                                    tx: None,
+                                    cancelled: c,
+                                    delivered: d,
+                                });
+                            }
+                        }
+                        ModelAction::SubmitPending => {
+                            let c = Arc::new(AtomicUsize::new(0));
+                            let d = Arc::new(AtomicUsize::new(0));
+                            let (c2, d2) = (c.clone(), d.clone());
+                            let (tx, rx) = futures::channel::oneshot::channel::<Vec<u8>>();
+                            if let Ok(id) = engine.inbox.lock().unwrap().submit_tracked_reply(
+                                async move {
+                                    rx.await.map_err(|_| std::io::Error::other("aborted"))
+                                },
+                                move || {
+                                    c2.fetch_add(1, Ordering::SeqCst);
+                                },
+                                move || {
+                                    d2.fetch_add(1, Ordering::SeqCst);
+                                },
+                            ) {
+                                proptest::prop_assert!(id > 0 && id < GUEST_ID_BIT);
+                                last_fresh_host_id = Some(tracked.len());
+                                tracked.push(TrackedCall {
+                                    id,
+                                    tx: Some(tx),
+                                    cancelled: c,
+                                    delivered: d,
+                                });
+                            }
+                        }
+                        ModelAction::BindLatestToGuest(offset) => {
+                            if let Some(slot) = last_fresh_host_id.take() {
+                                let guest_id = GUEST_ID_BIT | u64::from(offset);
+                                let mut inbox = engine.inbox.lock().unwrap();
+                                if inbox.check_guest_ids(&[guest_id]).is_ok() {
+                                    let host_id = tracked[slot].id;
+                                    if inbox.queued.iter().any(|(qid, _)| *qid == host_id) {
+                                        inbox.bind_guest_id(host_id, guest_id);
+                                        tracked[slot].id = guest_id;
+                                    }
+                                }
+                            }
+                        }
+                        ModelAction::CompleteSlot(idx) => {
+                            if !tracked.is_empty() {
+                                let i = idx % tracked.len();
+                                if let Some(tx) = tracked[i].tx.take() {
+                                    let _ = tx.send(vec![0, b'k']);
+                                }
+                            }
+                        }
+                        ModelAction::CancelSlot(idx) => {
+                            if !tracked.is_empty() {
+                                let id = tracked[idx % tracked.len()].id;
+                                engine.inbox.lock().unwrap().cancel(id);
+                                last_fresh_host_id = None;
+                            }
+                        }
+                        ModelAction::PollAndDeliver => {
+                            last_fresh_host_id = None;
+                            if let Some(Ok(Wake::Calls)) =
+                                poll_fn(|cx| engine.poll_batch(cx)).now_or_never()
+                            {
+                                proptest::prop_assert!(engine.batch_ids.len() <= MAX_BATCH_COUNT);
+                                proptest::prop_assert!(engine.batch.len() <= MAX_BATCH_BYTES);
+                                engine.delivered();
+                            }
+                        }
+                        ModelAction::Clear => {
+                            last_fresh_host_id = None;
+                            engine.clear();
+                        }
+                    }
+                    proptest::prop_assert!(
+                        engine.inbox.lock().unwrap().outstanding.len() <= MAX_PENDING
+                    );
+                }
+
+                // Settle all remaining items via clear and verify XOR disposition.
+                engine.clear();
+                proptest::prop_assert!(!engine.is_pending());
+                for item in tracked {
+                    let cancelled = item.cancelled.load(Ordering::SeqCst);
+                    let delivered = item.delivered.load(Ordering::SeqCst);
+                    proptest::prop_assert_eq!(
+                        cancelled + delivered,
+                        1,
+                        "request id={} had cancelled={} delivered={}",
+                        item.id,
+                        cancelled,
+                        delivered
+                    );
+                }
+                Ok(())
+            })?;
+        }
+    }
+
+    #[cfg(kani)]
+    mod kani_proofs {
+        use super::*;
+
+        #[kani::proof]
+        fn kani_check_guest_ids_bit_and_uniqueness() {
+            let mut inbox = Inbox {
+                negotiated: true,
+                ..Inbox::default()
+            };
+            let existing: u64 = kani::any();
+            kani::assume(existing >= GUEST_ID_BIT);
+            let (abort, _) = AbortHandle::new_pair();
+            inbox.outstanding.insert(existing, abort);
+
+            let a: u64 = kani::any();
+            let b: u64 = kani::any();
+            if inbox.check_guest_ids(&[a, b]).is_ok() {
+                assert!(a & GUEST_ID_BIT != 0);
+                assert!(b & GUEST_ID_BIT != 0);
+                assert_ne!(a, b);
+                assert_ne!(a, existing);
+                assert_ne!(b, existing);
+            }
+        }
+
+        #[kani::proof]
+        fn kani_capacity_check_no_overflow() {
+            let mut inbox = Inbox {
+                negotiated: kani::any(),
+                next_id: kani::any(),
+                ..Inbox::default()
+            };
+            let count: usize = kani::any();
+            kani::assume(count <= 128);
+            let _ = inbox.check_capacity_after_cancel(count, &[]);
+        }
     }
 }

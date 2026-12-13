@@ -66,6 +66,9 @@ fn embed_smp_cpl0_elf() {
 }
 
 fn main() {
+    if std::env::var_os("CARGO_CFG_HLUK_LOOM").is_some() {
+        println!("cargo:rustc-cfg=loom");
+    }
     if std::env::var_os("CARGO_FEATURE_SMP_EMBEDDED_GUEST").is_some()
         && std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
         && std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("x86_64")

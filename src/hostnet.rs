@@ -32,17 +32,36 @@
 //! Errno values are Linux errnos (see [`crate::errno`]) — the guest is a
 //! Linux-ABI unikernel whatever the host OS is.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, RwLock, Weak};
-use std::task::{Context, Poll, ready};
+use std::sync::{Arc, Mutex, Weak};
+#[cfg(not(loom))]
+use std::task::ready;
+use std::task::{Context, Poll};
 use std::time::Duration;
+
+#[cfg(not(loom))]
+mod sync_prim {
+    pub(super) use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    pub(super) use std::sync::{Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+}
+
+#[cfg(loom)]
+mod sync_prim {
+    pub(super) use loom::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    pub(super) use loom::sync::{
+        Arc, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard,
+    };
+}
+
+use sync_prim::Ordering;
 
 use hyperlight_host::func::Registerable;
 use rustix::event::{PollFd, PollFlags, Timespec};
-use rustix::fd::{AsFd, OwnedFd};
+#[cfg(not(loom))]
+use rustix::fd::AsFd;
+use rustix::fd::OwnedFd;
 use rustix::io::Errno;
 use rustix::net::{
     self, AddressFamily, Protocol, RecvFlags, SendFlags, Shutdown, SocketFlags, SocketType, sockopt,
@@ -56,11 +75,44 @@ const MAX_SOCKETS: usize = 1024;
 
 type Accepted = (OwnedFd, Option<SocketAddr>);
 
+#[cfg(not(loom))]
 enum AsyncSocketIo {
     Stream(tokio::net::TcpStream),
     Datagram(tokio::net::UdpSocket),
     Listener {
         io: tokio::net::TcpListener,
+        accepted: Option<std::io::Result<Accepted>>,
+    },
+}
+
+#[cfg(loom)]
+struct LoomUnavailableIo;
+
+#[cfg(loom)]
+impl LoomUnavailableIo {
+    fn try_write(&self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+    fn try_send(&self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+    fn try_send_to(&self, _: &[u8], _: SocketAddr) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+    fn try_read(&self, _: &mut [u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+    fn try_recv_from(&self, _: &mut [u8]) -> std::io::Result<(usize, SocketAddr)> {
+        Err(std::io::ErrorKind::WouldBlock.into())
+    }
+}
+
+#[cfg(loom)]
+#[allow(dead_code)]
+enum AsyncSocketIo {
+    Stream(LoomUnavailableIo),
+    Datagram(LoomUnavailableIo),
+    Listener {
         accepted: Option<std::io::Result<Accepted>>,
     },
 }
@@ -74,6 +126,7 @@ struct AsyncSocket {
 }
 
 impl AsyncSocket {
+    #[cfg(not(loom))]
     fn new(socket: &OwnedFd, meta: SockMeta, runtime: tokio::runtime::Id) -> std::io::Result<Self> {
         let owned = socket.try_clone()?;
         let io = if meta.listening {
@@ -87,6 +140,13 @@ impl AsyncSocket {
             AsyncSocketIo::Stream(tokio::net::TcpStream::from_std(owned.into())?)
         };
         Ok(Self { runtime, io })
+    }
+
+    #[cfg(loom)]
+    fn new(_: &OwnedFd, _: SockMeta, _: tokio::runtime::Id) -> std::io::Result<Self> {
+        Err(std::io::Error::other(
+            "tokio::net is disabled under cfg(loom)",
+        ))
     }
 
     fn has_accepted(&self) -> bool {
@@ -103,6 +163,7 @@ impl AsyncSocket {
         }
     }
 
+    #[cfg(not(loom))]
     fn poll_ready(
         &mut self,
         socket: &OwnedFd,
@@ -177,10 +238,20 @@ impl AsyncSocket {
             }
         }
     }
+
+    #[cfg(loom)]
+    fn poll_ready(
+        &mut self,
+        _: &OwnedFd,
+        _: &mut Context<'_>,
+        _: PollFlags,
+    ) -> Poll<std::io::Result<()>> {
+        Poll::Pending
+    }
 }
 
 #[derive(Clone)]
-struct NetworkWait(Weak<Net>, Arc<AtomicBool>);
+struct NetworkWait(Weak<Net>, sync_prim::Arc<sync_prim::AtomicBool>);
 
 impl Drop for NetworkWait {
     fn drop(&mut self) {
@@ -375,20 +446,27 @@ struct Socket {
     /// would overwrite what a newer one armed, so it is dropped.
     poll_seq: u64,
     /// Orders this socket's calls that wait on a policy verdict.
-    turn: Arc<Turn>,
+    turn: sync_prim::Arc<Turn>,
     /// The table's generation, and the one this socket was made in.  Clearing
     /// the table advances it, which revokes calls authorized earlier even on
     /// a socket the guest has since closed.
-    epoch: Arc<std::sync::atomic::AtomicU64>,
+    epoch: sync_prim::Arc<sync_prim::AtomicU64>,
     born: u64,
 }
 
 /// Submission order of one socket's pending calls.  Tickets are taken
 /// while the batch function's lock orders submissions; each call's I/O
 /// then waits for the ones before it, however long its own verdict took.
-#[derive(Default)]
 struct Turn {
-    state: Mutex<TurnState>,
+    state: sync_prim::Mutex<TurnState>,
+}
+
+impl Default for Turn {
+    fn default() -> Self {
+        Self {
+            state: sync_prim::Mutex::new(TurnState::default()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -400,7 +478,7 @@ struct TurnState {
 }
 
 impl Turn {
-    fn state(&self) -> MutexGuard<'_, TurnState> {
+    fn state(&self) -> sync_prim::MutexGuard<'_, TurnState> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -410,12 +488,11 @@ impl Turn {
     }
 }
 
-/// One place in a socket's [`Turn`]; given up when dropped, whether the
-/// call ran, was refused or was cancelled.
-struct SocketOpGuard(Arc<AtomicUsize>);
+/// One in-flight socket or table operation; decremented on drop.
+pub(crate) struct SocketOpGuard(sync_prim::Arc<sync_prim::AtomicUsize>);
 
 impl SocketOpGuard {
-    fn new(in_flight: &Arc<AtomicUsize>) -> Self {
+    fn new(in_flight: &sync_prim::Arc<sync_prim::AtomicUsize>) -> Self {
         in_flight.fetch_add(1, Ordering::AcqRel);
         Self(in_flight.clone())
     }
@@ -428,13 +505,13 @@ impl Drop for SocketOpGuard {
 }
 
 struct TurnTicket {
-    turn: Arc<Turn>,
+    turn: sync_prim::Arc<Turn>,
     n: u64,
     _op: SocketOpGuard,
 }
 
 impl TurnTicket {
-    fn new(turn: Arc<Turn>, op: SocketOpGuard) -> Self {
+    fn new(turn: sync_prim::Arc<Turn>, op: SocketOpGuard) -> Self {
         let n = {
             let mut s = turn.state();
             s.next += 1;
@@ -443,16 +520,17 @@ impl TurnTicket {
         Self { turn, n, _op: op }
     }
 
+    fn poll_ready(&self, waker: &std::task::Waker) -> Poll<()> {
+        let mut s = self.turn.state();
+        if s.served == self.n {
+            return Poll::Ready(());
+        }
+        s.waiting.push(waker.clone());
+        Poll::Pending
+    }
+
     async fn wait(&self) {
-        std::future::poll_fn(|cx| {
-            let mut s = self.turn.state();
-            if s.served == self.n {
-                return std::task::Poll::Ready(());
-            }
-            s.waiting.push(cx.waker().clone());
-            std::task::Poll::Pending
-        })
-        .await
+        std::future::poll_fn(|cx| self.poll_ready(cx.waker())).await
     }
 }
 
@@ -471,6 +549,28 @@ impl Drop for TurnTicket {
             waker.wake();
         }
     }
+}
+
+/// Apply a completed `net_poll` probe's readiness update only when no
+/// newer probe has begun on this socket (`current_seq == probe_seq`).
+fn apply_poll_interests(
+    interests: &mut PollFlags,
+    current_seq: u64,
+    probe_seq: u64,
+    events: i16,
+    revents: i16,
+) -> bool {
+    if current_seq != probe_seq {
+        return false;
+    }
+    let err = revents & (POLLERR | POLLHUP | POLLNVAL) != 0;
+    if events & POLLIN != 0 {
+        interests.set(PollFlags::IN, revents & POLLIN == 0 && !err);
+    }
+    if events & POLLOUT != 0 {
+        interests.set(PollFlags::OUT, revents & POLLOUT == 0 && !err);
+    }
+    true
 }
 
 impl Socket {
@@ -509,31 +609,31 @@ impl Socket {
 /// dropped from the map lives on until the calls that already found it
 /// return, and then its socket closes.
 struct SocketTable {
-    inner: RwLock<TableInner>,
-    epoch: Arc<std::sync::atomic::AtomicU64>,
-    in_flight: Arc<AtomicUsize>,
+    inner: sync_prim::RwLock<TableInner>,
+    epoch: sync_prim::Arc<sync_prim::AtomicU64>,
+    in_flight: sync_prim::Arc<sync_prim::AtomicUsize>,
 }
 
 struct TableInner {
-    sockets: HashMap<i32, Arc<Mutex<Socket>>>,
+    sockets: BTreeMap<i32, sync_prim::Arc<sync_prim::Mutex<Socket>>>,
     next_fd: i32,
 }
 
-type SocketRef = Arc<Mutex<Socket>>;
+type SocketRef = sync_prim::Arc<sync_prim::Mutex<Socket>>;
 
 /// A socket's state, locked.  A holder that panicked left nothing a
 /// later call cannot read.
-fn lock(socket: &Mutex<Socket>) -> MutexGuard<'_, Socket> {
+fn lock(socket: &sync_prim::Mutex<Socket>) -> sync_prim::MutexGuard<'_, Socket> {
     socket.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl SocketTable {
     fn new() -> Self {
         Self {
-            epoch: Arc::default(),
-            in_flight: Arc::default(),
-            inner: RwLock::new(TableInner {
-                sockets: HashMap::new(),
+            epoch: sync_prim::Arc::new(sync_prim::AtomicU64::new(0)),
+            in_flight: sync_prim::Arc::new(sync_prim::AtomicUsize::new(0)),
+            inner: sync_prim::RwLock::new(TableInner {
+                sockets: BTreeMap::new(),
                 next_fd: 3, // skip stdin/stdout/stderr
             }),
         }
@@ -547,11 +647,11 @@ impl SocketTable {
         self.in_flight.load(Ordering::Acquire) == 0 && self.read().sockets.is_empty()
     }
 
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, TableInner> {
+    fn read(&self) -> sync_prim::RwLockReadGuard<'_, TableInner> {
         self.inner.read().unwrap_or_else(|e| e.into_inner())
     }
 
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, TableInner> {
+    fn write(&self) -> sync_prim::RwLockWriteGuard<'_, TableInner> {
         self.inner.write().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -573,7 +673,7 @@ impl SocketTable {
         inner.next_fd = fd.wrapping_add(1);
         inner.sockets.insert(
             fd,
-            Arc::new(Mutex::new(Socket {
+            sync_prim::Arc::new(sync_prim::Mutex::new(Socket {
                 handle: sock,
                 meta: SockMeta {
                     udp,
@@ -586,7 +686,7 @@ impl SocketTable {
                 registration: None,
                 interests: PollFlags::empty(),
                 poll_seq: 0,
-                turn: Arc::default(),
+                turn: sync_prim::Arc::new(Turn::default()),
                 epoch: self.epoch.clone(),
                 born: self.epoch.load(Ordering::Acquire),
             })),
@@ -618,12 +718,12 @@ impl SocketTable {
             .collect()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     fn len(&self) -> usize {
         self.read().sockets.len()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     fn contains_key(&self, fd: &i32) -> bool {
         self.read().sockets.contains_key(fd)
     }
@@ -834,7 +934,7 @@ pub(crate) struct Net {
     /// `redirect_binds`).
     table: SocketTable,
     /// Serializes the check that guest listen ports are unique.
-    redirect_binds: Mutex<()>,
+    redirect_binds: sync_prim::Mutex<()>,
     /// `None` when the guest has no network: `socket()` is refused, so
     /// nothing else can happen.  The `net_*` functions exist all the same,
     /// since a restore must offer every host function the snapshot's
@@ -844,7 +944,7 @@ pub(crate) struct Net {
     /// Where the guest's TCP listeners are bound, whatever address it
     /// asks for (see [`Self::bind`]); `None` binds them where it asks.
     listen_redirect: Option<IpAddr>,
-    async_waiting: AtomicBool,
+    async_waiting: sync_prim::AtomicBool,
     waiter: futures::task::AtomicWaker,
 }
 
@@ -867,11 +967,11 @@ impl Net {
         }
         Self {
             table: SocketTable::new(),
-            redirect_binds: Mutex::new(()),
+            redirect_binds: sync_prim::Mutex::new(()),
             policy: Some(policy),
             listen_ports,
             listen_redirect: None,
-            async_waiting: AtomicBool::new(false),
+            async_waiting: sync_prim::AtomicBool::new(false),
             waiter: futures::task::AtomicWaker::new(),
         }
     }
@@ -888,15 +988,21 @@ impl Net {
     pub(crate) fn disabled() -> Self {
         Self {
             table: SocketTable::new(),
-            redirect_binds: Mutex::new(()),
+            redirect_binds: sync_prim::Mutex::new(()),
             policy: None,
             listen_ports: None,
             listen_redirect: None,
-            async_waiting: AtomicBool::new(false),
+            async_waiting: sync_prim::AtomicBool::new(false),
             waiter: futures::task::AtomicWaker::new(),
         }
     }
 
+    #[cfg(loom)]
+    fn socket_io<'a>(&self, _entry: &'a mut Socket, _fd: i32) -> Res<Option<&'a AsyncSocketIo>> {
+        Ok(None)
+    }
+
+    #[cfg(not(loom))]
     fn socket_io<'a>(&self, entry: &'a mut Socket, fd: i32) -> Res<Option<&'a AsyncSocketIo>> {
         // Boot, submit and restore can enter the guest outside a runtime.
         // They do immediate I/O only; queued futures wait for the next step.
@@ -1903,20 +2009,14 @@ impl Net {
                 }
                 revents[i] |= POLLIN;
             }
-            if socket.poll_seq != seqs[i] {
-                continue;
-            }
-            let err = revents[i] & (POLLERR | POLLHUP | POLLNVAL) != 0;
-            if events & POLLIN != 0 {
-                socket
-                    .interests
-                    .set(PollFlags::IN, revents[i] & POLLIN == 0 && !err);
-            }
-            if events & POLLOUT != 0 {
-                socket
-                    .interests
-                    .set(PollFlags::OUT, revents[i] & POLLOUT == 0 && !err);
-            }
+            let current_seq = socket.poll_seq;
+            apply_poll_interests(
+                &mut socket.interests,
+                current_seq,
+                seqs[i],
+                events,
+                revents[i],
+            );
         }
         self.waiter.wake();
         (ready, revents)
@@ -1988,20 +2088,60 @@ impl Net {
         !self.async_waiting.load(Ordering::Acquire) && self.table.is_quiesced()
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, not(loom)))]
     pub(crate) fn is_enabled(&self) -> bool {
         self.policy.is_some()
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_open_udp(&self) -> i32 {
+        self.socket(AF_INET, SOCK_DGRAM, 0).unwrap()
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_close(&self, fd: i32) {
+        self.close(fd).unwrap();
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_op_guard(&self) -> SocketOpGuard {
+        self.table.op_guard()
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_arm_wait(self: &Arc<Self>) -> impl std::any::Any + use<> {
+        self.try_arm_wait().expect("network wait must arm")
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_open_socket_count(&self) -> usize {
+        self.table.len()
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_revoked_probe(&self, fd: i32) -> Option<impl Fn() -> bool + use<>> {
+        let sock = self.table.get(fd).ok()?;
+        Some(move || lock(&sock).revoked())
+    }
+
+    fn try_arm_wait(self: &Arc<Self>) -> Option<NetworkWait> {
+        if self.async_waiting.swap(true, Ordering::AcqRel) {
+            return None;
+        }
+        Some(NetworkWait(
+            Arc::downgrade(self),
+            sync_prim::Arc::new(sync_prim::AtomicBool::new(true)),
+        ))
     }
 
     fn wait_reply(self: &Arc<Self>, inbox: &Arc<Mutex<crate::async_calls::Inbox>>) -> Vec<u8> {
         if !self.has_waitable() {
             return int_reply(0);
         }
-        if self.async_waiting.swap(true, Ordering::AcqRel) {
+        let Some(wait) = self.try_arm_wait() else {
             tracing::warn!("duplicate asynchronous network wait");
             return int_reply(-errno::EBUSY);
-        }
-        let wait = NetworkWait(Arc::downgrade(self), Arc::new(AtomicBool::new(true)));
+        };
         let cancelled = wait.clone();
         let reply = async move {
             futures::future::poll_fn(|cx| match wait.0.upgrade() {
@@ -2783,15 +2923,15 @@ fn addr_result(sa: &SocketAddr) -> Vec<u8> {
 // These drive the socket layer directly (no hypervisor) so they run on
 // every host OS, which is where the portability bugs live.
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use crate::async_calls::{PendingCalls, Wake};
     use crate::net_policy::AllowList;
     use futures::{FutureExt, future::poll_fn};
-    use rustix::fd::{AsRawFd, RawFd};
-    use std::collections::HashSet;
-    use std::sync::atomic::AtomicUsize;
+    use rustix::fd::{AsFd, AsRawFd, RawFd};
+    use std::collections::{HashMap, HashSet};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
 
     #[derive(Default)]
     struct WakeCount(AtomicUsize);
@@ -5263,5 +5403,323 @@ mod tests {
         assert!(!net.is_quiesced());
         engine.clear();
         assert!(net.is_quiesced());
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+
+    #[test]
+    fn loom_poll_seq_drops_stale_interest_updates() {
+        loom::model(|| {
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            let fd = net.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+            let sock = net.table.get(fd).unwrap();
+
+            let s_a = sock.clone();
+            let vcpu_a = loom::thread::spawn(move || {
+                let seq = {
+                    let mut guard = lock(&s_a);
+                    guard.poll_seq += 1;
+                    guard.poll_seq
+                };
+                // Simulate OS poll observing no data yet (`revents = 0`, would arm POLLIN).
+                loom::thread::yield_now();
+                let mut guard = lock(&s_a);
+                let cur = guard.poll_seq;
+                (
+                    seq,
+                    apply_poll_interests(&mut guard.interests, cur, seq, POLLIN, 0),
+                )
+            });
+
+            let s_b = sock.clone();
+            let vcpu_b = loom::thread::spawn(move || {
+                let seq = {
+                    let mut guard = lock(&s_b);
+                    guard.poll_seq += 1;
+                    guard.poll_seq
+                };
+                // Simulate OS poll observing ready data (`revents = POLLIN`, clears POLLIN).
+                let mut guard = lock(&s_b);
+                let cur = guard.poll_seq;
+                (
+                    seq,
+                    apply_poll_interests(&mut guard.interests, cur, seq, POLLIN, POLLIN),
+                )
+            });
+
+            let (seq_a, applied_a) = vcpu_a.join().unwrap();
+            let (seq_b, _applied_b) = vcpu_b.join().unwrap();
+            let final_interests = lock(&sock).interests;
+
+            if seq_b > seq_a {
+                assert!(
+                    !final_interests.contains(PollFlags::IN),
+                    "stale poll_seq={seq_a} overwrote newer poll_seq={seq_b}"
+                );
+            } else {
+                assert!(applied_a);
+            }
+            net.close(fd).unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_poll_seq_negative_control_catches_missing_sequence_guard() {
+        let caught = std::panic::catch_unwind(|| {
+            loom::model(|| {
+                let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+                let fd = net.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+                let sock = net.table.get(fd).unwrap();
+
+                let s_a = sock.clone();
+                let vcpu_a = loom::thread::spawn(move || {
+                    let seq = {
+                        let mut g = lock(&s_a);
+                        g.poll_seq += 1;
+                        g.poll_seq
+                    };
+                    loom::thread::yield_now();
+                    let mut g = lock(&s_a);
+                    // Negative control: pass `cur` as `probe_seq`, bypassing `poll_seq` check.
+                    let cur = g.poll_seq;
+                    let _ = apply_poll_interests(&mut g.interests, cur, cur, POLLIN, 0);
+                    seq
+                });
+
+                let s_b = sock.clone();
+                let vcpu_b = loom::thread::spawn(move || {
+                    let seq = {
+                        let mut g = lock(&s_b);
+                        g.poll_seq += 1;
+                        g.poll_seq
+                    };
+                    let mut g = lock(&s_b);
+                    let cur = g.poll_seq;
+                    let _ = apply_poll_interests(&mut g.interests, cur, seq, POLLIN, POLLIN);
+                    seq
+                });
+
+                let seq_a = vcpu_a.join().unwrap();
+                let seq_b = vcpu_b.join().unwrap();
+                if seq_b > seq_a {
+                    assert!(!lock(&sock).interests.contains(PollFlags::IN));
+                }
+            });
+        });
+        assert!(
+            caught.is_err(),
+            "negative control without poll_seq guard must be caught by Loom"
+        );
+    }
+
+    #[test]
+    fn loom_quiescence_and_epoch_revocation_exclude_inflight_and_stale_ops() {
+        loom::model(|| {
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            let fd = net.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+            let sock = net.table.get(fd).unwrap();
+            // Guest closes `fd` while a deferred policy check still holds `sock` + `op_guard`.
+            net.close(fd).unwrap();
+            let op = net.table.op_guard();
+
+            let n_worker = net.clone();
+            let worker = loom::thread::spawn(move || {
+                let _op = op;
+                let guard = lock(&sock);
+                let was_revoked = guard.revoked();
+                if !was_revoked {
+                    assert!(!n_worker.is_quiesced());
+                }
+                drop(guard);
+                was_revoked
+            });
+
+            let n_host = net.clone();
+            let host = loom::thread::spawn(move || {
+                let wait = n_host.try_arm_wait().unwrap();
+                assert!(!n_host.is_quiesced());
+                drop(wait);
+                n_host.reset();
+                n_host.is_quiesced()
+            });
+
+            let _was_revoked = worker.join().unwrap();
+            let host_saw_quiesced = host.join().unwrap();
+            if host_saw_quiesced {
+                assert_eq!(net.table.in_flight.load(Ordering::Acquire), 0);
+            }
+            assert!(net.is_quiesced());
+        });
+    }
+
+    #[test]
+    fn loom_turn_ticket_preserves_submission_order_under_cancellation() {
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        fn notify_waker(notify: &Arc<loom::sync::Notify>) -> Waker {
+            unsafe fn clone_raw(ptr: *const ()) -> RawWaker {
+                let arc = unsafe { Arc::from_raw(ptr.cast::<loom::sync::Notify>()) };
+                let cloned = arc.clone();
+                let _ = Arc::into_raw(arc);
+                RawWaker::new(Arc::into_raw(cloned).cast(), &VTABLE)
+            }
+            unsafe fn wake_raw(ptr: *const ()) {
+                let arc = unsafe { Arc::from_raw(ptr.cast::<loom::sync::Notify>()) };
+                arc.notify();
+            }
+            unsafe fn wake_by_ref_raw(ptr: *const ()) {
+                let arc = unsafe { Arc::from_raw(ptr.cast::<loom::sync::Notify>()) };
+                arc.notify();
+                let _ = Arc::into_raw(arc);
+            }
+            unsafe fn drop_raw(ptr: *const ()) {
+                let _ = unsafe { Arc::from_raw(ptr.cast::<loom::sync::Notify>()) };
+            }
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
+            let raw = RawWaker::new(Arc::into_raw(notify.clone()).cast(), &VTABLE);
+            unsafe { Waker::from_raw(raw) }
+        }
+
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            let fd = net.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+            let sock = net.table.get(fd).unwrap();
+            let turn = lock(&sock).turn.clone();
+            net.close(fd).unwrap();
+
+            let t0 = TurnTicket::new(turn.clone(), net.table.op_guard());
+            let t1_cancelled = TurnTicket::new(turn.clone(), net.table.op_guard());
+            let t2 = TurnTicket::new(turn.clone(), net.table.op_guard());
+            assert!(!net.is_quiesced());
+
+            let executed = loom::sync::Arc::new(loom::sync::Mutex::new(Vec::new()));
+            let notify = Arc::new(loom::sync::Notify::new());
+
+            let ex0 = executed.clone();
+            let h0 = loom::thread::spawn(move || {
+                assert!(t0.poll_ready(Waker::noop()).is_ready());
+                ex0.lock().unwrap().push(0u64);
+                drop(t0);
+            });
+
+            let h1 = loom::thread::spawn(move || {
+                drop(t1_cancelled);
+            });
+
+            let ex2 = executed.clone();
+            let n2 = notify.clone();
+            let h2 = loom::thread::spawn(move || {
+                let waker = notify_waker(&n2);
+                while t2.poll_ready(&waker).is_pending() {
+                    n2.wait();
+                }
+                ex2.lock().unwrap().push(2u64);
+                drop(t2);
+            });
+
+            h0.join().unwrap();
+            h1.join().unwrap();
+            h2.join().unwrap();
+
+            assert_eq!(*executed.lock().unwrap(), vec![0, 2]);
+            assert!(turn.idle());
+            assert!(net.is_quiesced());
+        });
+    }
+
+    #[test]
+    fn loom_accept_has_waitable_and_redirect_bind_never_deadlock() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let net = Arc::new(
+                Net::new(NetworkPolicy::AllowAll, Some(ListenPorts::all()))
+                    .with_listen_redirect(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            );
+            let unspec = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+            let srv = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+            net.bind(srv, unspec(18080)).unwrap();
+            net.listen(srv, 4).unwrap();
+            let host_addr = {
+                let sock = net.table.get(srv).unwrap();
+                let s = lock(&sock);
+                SocketAddr::try_from(net::getsockname(&s.handle).unwrap()).unwrap()
+            };
+            let raw_client = net::socket_with(
+                AddressFamily::INET,
+                SocketType::STREAM,
+                SocketFlags::empty(),
+                None,
+            )
+            .unwrap();
+            net::connect(&raw_client, &host_addr).unwrap();
+            let cand = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+
+            let n_accept = net.clone();
+            let t_accept = loom::thread::spawn(move || {
+                let (conn_fd, peer) = n_accept.accept(srv).unwrap();
+                assert!(peer.is_some());
+                conn_fd
+            });
+
+            let n_probe = net.clone();
+            let t_probe = loom::thread::spawn(move || {
+                let _ = n_probe.has_waitable();
+                assert_eq!(n_probe.bind(cand, unspec(18080)), Err(errno::EADDRINUSE));
+                n_probe.bind(cand, unspec(18081)).unwrap();
+            });
+
+            let conn_fd = t_accept.join().unwrap();
+            t_probe.join().unwrap();
+            drop(raw_client);
+            net.close(conn_fd).unwrap();
+            net.close(cand).unwrap();
+            net.close(srv).unwrap();
+            assert!(net.is_quiesced());
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "deadlock")]
+    fn loom_ab_ba_deadlock_negative_control_is_caught() {
+        loom::model(|| {
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            let srv = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+
+            // Negative control: Thread A holds `Mutex<Socket>` and acquires `table.write()`,
+            // while Thread B holds `table.read()` and acquires `Mutex<Socket>`.
+            // `ManuallyDrop` avoids running Loom guard destructors during generator teardown
+            // after Loom detects the deadlock (`active_id == None`), while still releasing
+            // both guards cleanly on non-deadlocking schedules.
+            let n_a = net.clone();
+            let t_a = loom::thread::spawn(move || {
+                let sock = n_a.table.get(srv).unwrap();
+                let sock_guard = std::mem::ManuallyDrop::new(lock(&sock));
+                loom::thread::yield_now();
+                let map_write = std::mem::ManuallyDrop::new(n_a.table.write());
+                drop(std::mem::ManuallyDrop::into_inner(map_write));
+                drop(std::mem::ManuallyDrop::into_inner(sock_guard));
+            });
+
+            let n_b = net.clone();
+            let t_b = loom::thread::spawn(move || {
+                let map_read = std::mem::ManuallyDrop::new(n_b.table.read());
+                loom::thread::yield_now();
+                for s in map_read.sockets.values() {
+                    let sock_guard = std::mem::ManuallyDrop::new(lock(s));
+                    drop(std::mem::ManuallyDrop::into_inner(sock_guard));
+                }
+                drop(std::mem::ManuallyDrop::into_inner(map_read));
+            });
+
+            t_a.join().unwrap();
+            t_b.join().unwrap();
+        });
     }
 }

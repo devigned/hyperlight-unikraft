@@ -948,7 +948,7 @@ fn dns_read_name(data: &[u8], pos: &mut usize) -> Option<String> {
 
 // ── Tests ──────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::time::Instant;
 

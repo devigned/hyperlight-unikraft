@@ -7,6 +7,9 @@ license = "Apache-2.0"
 repository = "https://github.com/hyperlight-dev/hyperlight-unikraft"
 readme = "README.md"
 
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)', 'cfg(hluk_loom)', 'cfg(kani)'] }
+
 [build-dependencies]
 sha2 = "0.11"
 # build.rs also embeds the `hluk init` templates (templates/) into the binary.
@@ -110,9 +113,15 @@ hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "6
 # Private working set for the bench RSS line (already in the tree via clap).
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
+[target.'cfg(any(loom, hluk_loom))'.dependencies]
+loom = "0.7"
+tokio = { version = "1", features = ["sync"] }
+
 [dev-dependencies]
 tempfile = "3"
 # To read the guest kernel's messages, Hyperlight's guest log, in tests.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # The Postcard codec tests' external byte chunks.
 bytes = "1"
+loom = "0.7"
+proptest = "1.11"

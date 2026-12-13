@@ -7,7 +7,7 @@ pub(crate) async fn sleep_until(deadline: Instant) {
     if deadline <= Instant::now() {
         return;
     }
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(loom)))]
     match native_sleep_until(deadline).await {
         Ok(()) => return,
         Err(error) => tracing::debug!(%error, "native timer unavailable; using Tokio timer"),
@@ -16,7 +16,7 @@ pub(crate) async fn sleep_until(deadline: Instant) {
     tokio::time::sleep_until(deadline.into()).await;
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(loom)))]
 async fn native_sleep_until(deadline: Instant) -> std::io::Result<()> {
     use rustix::time::{
         Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create,
@@ -62,7 +62,7 @@ async fn native_sleep_until(deadline: Instant) -> std::io::Result<()> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use futures::FutureExt;
@@ -85,7 +85,7 @@ mod tests {
         assert!(Instant::now() >= deadline);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(loom)))]
     #[tokio::test]
     async fn native_timer_completes_without_the_fallback() {
         let deadline = Instant::now() + Duration::from_millis(5);
