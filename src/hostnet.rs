@@ -2497,6 +2497,7 @@ mod tests {
                 net.listen(listener, 1).unwrap();
                 let _peer =
                     std::net::TcpStream::connect(net.local_addr(listener).unwrap()).unwrap();
+                wait(&net, listener, POLLIN);
                 let baseline = net.table().sockets.len();
                 let mut engine = PendingCalls::default();
                 engine.inbox.lock().unwrap().negotiated = true;
