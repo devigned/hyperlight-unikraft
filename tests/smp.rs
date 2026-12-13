@@ -1,0 +1,1662 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 The Hyperlight Authors.
+
+//! Multi-vCPU boot of a self-contained SMP native kernel on Linux x86-64 KVM.
+//!
+//! Needs the `smp` feature, a Hyperlight carrying the SMP host API and a
+//! matching SMP-capable native kernel (`HLUK_SMP_KERNEL`, optionally pinned by
+//! `HLUK_SMP_KERNEL_SHA256`).  Without the kernel the tests fail rather than
+//! silently skip: a missing paired artifact is not a pass.
+
+#![cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+
+use hyperlight_unikraft::{NetworkPolicy, SandboxBuilder, Yield};
+
+fn kernel() -> std::path::PathBuf {
+    let p = std::env::var_os("HLUK_SMP_KERNEL")
+        .expect("HLUK_SMP_KERNEL must name the paired SMP native kernel");
+    let p = std::path::PathBuf::from(p);
+    if let Ok(want) = std::env::var("HLUK_SMP_KERNEL_SHA256") {
+        let out = std::process::Command::new("sha256sum")
+            .arg(&p)
+            .output()
+            .unwrap();
+        let got = String::from_utf8_lossy(&out.stdout);
+        assert!(got.starts_with(&want), "kernel digest mismatch: {got}");
+    }
+    p
+}
+
+#[test]
+fn single_vcpu_is_rejected_by_smp_path_only_when_asked_for_zero() {
+    assert!(
+        SandboxBuilder::from_kernel(kernel())
+            .vcpus(0)
+            .boot()
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn smp_kernel_boots_at_each_supported_count() {
+    let n: u32 = std::env::var("HLUK_SMP_VCPUS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2);
+    let mut b = SandboxBuilder::from_kernel(kernel())
+        .scratch_mb(64)
+        .vcpus(n);
+    // HLUK_SMP_NET=1 for kernels that exercise host sockets.
+    if std::env::var_os("HLUK_SMP_NET").is_some() {
+        b = b.network(NetworkPolicy::AllowAll);
+    }
+    let mut sb = b.boot().unwrap();
+    let out = sb.drain_output();
+    let err = sb.drain_stderr();
+    let code = sb.join().await.unwrap();
+    eprintln!("vcpus={n} exit={code}\nstdout={out}\nstderr={err}");
+    assert_eq!(code, 0);
+}
+
+/// A devfs kernel (real `AsyncHostCallInit` v1, batch and `step_async`) whose
+/// guest drives sockets through hostnet on `n` vCPUs.  Returns the output and
+/// the number of VM entries the run took.
+async fn hostnet_run(n: u32, policy: NetworkPolicy) -> (i32, String, u32) {
+    hostnet_run_with("HLUK_SMP_HOSTNET_KERNEL", n, policy).await
+}
+
+async fn hostnet_run_with(var: &str, n: u32, policy: NetworkPolicy) -> (i32, String, u32) {
+    let path = std::env::var_os(var).unwrap_or_else(|| panic!("{var} must name the paired kernel"));
+    let mut sb = SandboxBuilder::from_kernel(path)
+        .scratch_mb(64)
+        .vcpus(n)
+        .network(policy)
+        .boot()
+        .unwrap();
+    let mut steps = 0;
+    let status = loop {
+        steps += 1;
+        assert!(steps < 5000, "the guest is spinning the host");
+        if let Yield::Exited { status } = sb.step().await.unwrap() {
+            break status;
+        }
+    };
+    (status, sb.drain_output(), steps)
+}
+
+#[tokio::test]
+async fn hostnet_wake_deadline_pollout_and_options_over_smp() {
+    for n in [2, 4, 8] {
+        let (status, out, steps) = hostnet_run(n, NetworkPolicy::AllowAll).await;
+        eprintln!("vcpus={n} steps={steps}\n{out}");
+        assert_eq!(status, 0, "{out}");
+        for line in [
+            "options ok",
+            "deadline ok",
+            "wake ok",
+            "connect errno=111",
+            "PASS",
+        ] {
+            assert!(out.contains(line), "missing {line:?} in {out:?}");
+        }
+        // 300 ms idle wait plus 16 paced wakes: a handful of entries each.
+        assert!(steps < 400, "{steps} entries");
+    }
+}
+
+#[tokio::test]
+async fn hostnet_policy_refuses_over_smp() {
+    let list = hyperlight_unikraft::BlockList::from_hosts(&["127.0.0.2"]).unwrap();
+    let (status, out, _) = hostnet_run(2, NetworkPolicy::BlockList(list)).await;
+    assert_eq!(status, 0, "{out}");
+    // Host-local destinations are refused under a block list.
+    assert!(out.contains("sendto errno=13"), "{out:?}");
+}
+
+/// The fixture parks a thread in a ReadStdin that stays pending, so socket
+/// waits run while an unrelated call is outstanding.  Needs this process's
+/// stdin held open and silent (`sleep 600 | cargo test ...`), which the
+/// test cannot arrange itself: `HLUK_SMP_HOLD_STDIN=1` says it is so.
+#[tokio::test]
+async fn hostnet_waits_while_an_unrelated_call_is_pending() {
+    assert!(
+        std::env::var_os("HLUK_SMP_HOLD_STDIN").is_some(),
+        "run with stdin held open and HLUK_SMP_HOLD_STDIN=1"
+    );
+    for n in [2, 4] {
+        let (status, out, steps) = hostnet_run_with(
+            "HLUK_SMP_HOSTNET_PENDING_KERNEL",
+            n,
+            NetworkPolicy::AllowAll,
+        )
+        .await;
+        assert_eq!(status, 0, "{out}");
+        for line in ["deadline ok", "wake ok", "PASS"] {
+            assert!(out.contains(line), "missing {line:?} in {out:?}");
+        }
+        assert!(steps < 400, "{steps} entries");
+    }
+}
+
+pub(crate) fn push_cpio_entry(
+    out: &mut Vec<u8>,
+    ino: u32,
+    mode: u32,
+    nlink: u32,
+    name: &str,
+    data: &[u8],
+) {
+    let fields = [
+        ino,
+        mode,
+        0,
+        0,
+        nlink,
+        0,
+        data.len() as u32,
+        0,
+        0,
+        0,
+        0,
+        name.len() as u32 + 1,
+        0,
+    ];
+    out.extend_from_slice(b"070701");
+    for f in fields {
+        out.extend_from_slice(format!("{f:08X}").as_bytes());
+    }
+    out.extend_from_slice(name.as_bytes());
+    out.push(0);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+    out.extend_from_slice(data);
+    while !out.len().is_multiple_of(4) {
+        out.push(0);
+    }
+}
+
+/// A deterministic newc archive of one small file, `hello` = "hello\n".
+fn tiny_cpio() -> Vec<u8> {
+    let mut out = Vec::new();
+    push_cpio_entry(&mut out, 1, 0o100644, 1, "hello", b"hello\n");
+    push_cpio_entry(&mut out, 0, 0, 1, "TRAILER!!!", b"");
+    out
+}
+
+/// Boot `path` as the initrd of a 2-vCPU guest and check what the guest
+/// reports: the window for the length, the exact length and a clean exit.
+async fn boot_initrd(path: &std::path::Path, len: u64) {
+    let kernel = std::env::var_os("HLUK_SMP_INITRD_KERNEL")
+        .expect("HLUK_SMP_INITRD_KERNEL must name the paired initrd-reading kernel");
+    let mut sb = SandboxBuilder::from_kernel(kernel)
+        .initrd(path)
+        .scratch_mb(64)
+        .vcpus(2)
+        .boot()
+        .unwrap();
+    let out = sb.drain_output();
+    let code = sb.join().await.unwrap();
+    let base = if len <= 17_547_264 {
+        0xfef00000u64
+    } else {
+        1 << 32
+    };
+    eprintln!("len={len}\n{out}");
+    assert!(out.contains(&format!("base={base:x} len={len}\n")), "{out}");
+    assert_eq!(code, 0);
+}
+
+/// Fresh SMP boot with an initrd across both fixed windows' bounds.
+#[tokio::test]
+async fn smp_fresh_boot_maps_small_and_large_initrds() {
+    for len in [248u64, 17_547_264, 17_547_265, 42_512_384, 71_413_760] {
+        let path =
+            std::env::temp_dir().join(format!("hluk-tiny-{}-{len}.cpio", std::process::id()));
+        let mut bytes = tiny_cpio();
+        bytes.resize(len as usize, 0);
+        std::fs::write(&path, bytes).unwrap();
+        boot_initrd(&path, len).await;
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
+/// A stock rootfs archive (`HLUK_SMP_STOCK_ROOTFS`), mapped and inspected by
+/// a native guest only; this runs no Linux ELF.
+#[tokio::test]
+async fn smp_fresh_boot_maps_a_stock_rootfs_archive() {
+    let path = std::path::PathBuf::from(
+        std::env::var_os("HLUK_SMP_STOCK_ROOTFS").expect("HLUK_SMP_STOCK_ROOTFS"),
+    );
+    let len = std::fs::metadata(&path).unwrap().len();
+    boot_initrd(&path, len).await;
+}
+
+/// An archive that does not fit either fixed window, or is empty, is refused
+/// before boot; it is never truncated or mapped elsewhere.
+#[test]
+fn smp_initrd_oversize_and_empty_are_refused() {
+    let dir = std::env::temp_dir().join(format!("hluk-initrd-edge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, len) in [("empty", 0u64), ("over", 71_413_760 + 1)] {
+        let path = dir.join(name);
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(len).unwrap();
+        let err = SandboxBuilder::from_kernel(kernel())
+            .initrd(&path)
+            .scratch_mb(64)
+            .vcpus(2)
+            .boot()
+            .err()
+            .expect("must be refused");
+        eprintln!("{name}: {err}");
+        assert!(err.to_string().contains("never truncated"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The CPL0 syscall boot is refused, never downgraded, on one vCPU.
+#[test]
+fn cpl0_syscall_boot_refuses_one_vcpu() {
+    let err = SandboxBuilder::from_kernel("/nonexistent/kernel")
+        .smp_cpl0_syscalls(true)
+        .boot()
+        .err()
+        .expect("one vCPU must be refused");
+    assert!(err.to_string().contains("at least 2 vCPUs"), "{err}");
+}
+
+/// Paired Linux ELF smoke on 2 vCPUs (`HLUK_SMP_SYSCALL_KERNEL` + `HLUK_SMP_SYSCALL_ROOTFS`).
+#[tokio::test]
+async fn smp_linux_elf_python_smoke() {
+    let kernel = std::env::var_os("HLUK_SMP_SYSCALL_KERNEL").expect("HLUK_SMP_SYSCALL_KERNEL");
+    let rootfs = std::env::var_os("HLUK_SMP_SYSCALL_ROOTFS").expect("HLUK_SMP_SYSCALL_ROOTFS");
+    let mut sb = SandboxBuilder::from_kernel(kernel)
+        .initrd(rootfs)
+        .scratch_mb(256)
+        .vcpus(2)
+        .smp_cpl0_syscalls(true)
+        .boot()
+        .unwrap();
+    sb.run("import sys; print('hluk-smp-' + str(6 * 7), sys.version.split()[0])")
+        .await
+        .unwrap();
+    let out = sb.drain_output();
+    assert!(out.contains("hluk-smp-42 3."), "{out}");
+}
+
+async fn assert_successive_python_calls(
+    sb: &mut hyperlight_unikraft::AppSandbox,
+    mut between: impl FnMut(&mut hyperlight_unikraft::AppSandbox, u32),
+) {
+    for i in 1..=4u32 {
+        let code = if i == 1 {
+            "acc = 0".to_string()
+        } else {
+            format!("acc += {i} * {i}; print('r{i}=' + str(acc))")
+        };
+        sb.run(code).await.unwrap();
+        let out = sb.drain_output();
+        if i > 1 {
+            let want = [0, 0, 4, 13, 29][i as usize];
+            assert!(out.contains(&format!("r{i}={want}")), "{out}");
+        }
+        between(sb, i);
+    }
+    sb.run("import threading; r=[]; ts=[threading.Thread(target=lambda k=k: r.append(k*k)) for k in range(4)]; [t.start() for t in ts]; [t.join() for t in ts]; print('t=' + str(sum(r)))")
+        .await
+        .unwrap();
+    assert!(sb.drain_output().contains("t=14"));
+}
+
+/// Successive retained calls on one instance at `HLUK_SMP_VCPUS` (2, 4 or 8).
+#[tokio::test]
+async fn smp_linux_elf_python_successive_calls() {
+    let kernel = std::env::var_os("HLUK_SMP_SYSCALL_KERNEL").expect("HLUK_SMP_SYSCALL_KERNEL");
+    let rootfs = std::env::var_os("HLUK_SMP_SYSCALL_ROOTFS").expect("HLUK_SMP_SYSCALL_ROOTFS");
+    let vcpus: u32 = std::env::var("HLUK_SMP_VCPUS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .expect("HLUK_SMP_VCPUS");
+    let mut sb = SandboxBuilder::from_kernel(kernel)
+        .initrd(rootfs)
+        .scratch_mb(256)
+        .vcpus(vcpus)
+        .smp_cpl0_syscalls(true)
+        .boot()
+        .unwrap();
+    assert_successive_python_calls(&mut sb, |_, _| {}).await;
+}
+
+/// The embedded guest refuses 1-to-N snapshot entry points with `Error::Vcpus`,
+/// writes nothing, and keeps serving successive calls.
+#[cfg(feature = "smp-embedded-guest")]
+#[tokio::test]
+async fn smp_embedded_guest_refuses_snapshots_and_keeps_serving() {
+    fn refused<T>(r: hyperlight_unikraft::Result<T>, n: u32) {
+        match r {
+            Err(hyperlight_unikraft::Error::Vcpus { requested, .. }) => assert_eq!(requested, n),
+            Err(e) => panic!("wrong error: {e}"),
+            Ok(_) => panic!("expected a refusal for {n} vCPUs"),
+        }
+    }
+    let rootfs = std::env::var_os("HLUK_SMP_SYSCALL_ROOTFS").expect("HLUK_SMP_SYSCALL_ROOTFS");
+    let n: u32 = std::env::var("HLUK_SMP_VCPUS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .expect("HLUK_SMP_VCPUS");
+    let tmp = tempfile::tempdir().unwrap();
+    let absent = tmp.path().join("absent");
+    let mut sb = SandboxBuilder::from_embedded_smp_cpl0()
+        .initrd(rootfs)
+        .scratch_mb(256)
+        .vcpus(n)
+        .boot()
+        .unwrap();
+    let handle = sb.interrupt_handle();
+    assert!(!handle.dropped());
+    assert_successive_python_calls(&mut sb, |sb, i| {
+        match i {
+            1 => refused(sb.snapshot(), n),
+            2 => refused(sb.snapshot_with_scratch_mb(64), n),
+            3 => refused(sb.snapshot_to(&absent), n),
+            _ => refused(sb.restore_from(&absent), n),
+        }
+        assert!(!absent.exists());
+    })
+    .await;
+    assert!(!handle.dropped());
+    drop(sb);
+    assert!(handle.dropped());
+    assert_eq!(std::fs::read_dir(tmp.path()).unwrap().count(), 0);
+}
+
+// ── Synchronous hostfs from application processors ─────────────────────
+//
+// Needs `HLUK_SMP_HOSTFS_KERNEL`: a devfs+hostfs native fixture on a guest
+// whose hostfs admits APs. The fixture mounts index 0 at /mnt/ap (rw) and
+// index 1 at /mnt/ro (ro). Seed files: bsp.bin "bsp-data", ap-a.bin "AAAA",
+// ap-b.bin "BBBB". It prints one line per check, exactly:
+//   `bsp cpu=0 read ok`        BSP reads /mnt/ap/bsp.bin
+//   `ap read cpu=<n> ok`       an AP reads /mnt/ap/bsp.bin (n >= 1)
+//   `ap write cpu=<n> ok`      an AP writes /mnt/ap/ap-out.txt = "from-ap"
+//   `ap enoent errno=2`, `ap erofs errno=30`, then `PASS`.
+// Only with 4 or more vCPUs, a separate phase has two threads pinned to two
+// different APs read /mnt/ap/ap-a.bin and /mnt/ap/ap-b.bin from offset 0 at
+// once and print `overlap file=ap-a.bin cpu=<n>` and `overlap file=ap-b.bin
+// cpu=<m>`. No other read is held up by the host.
+
+use hyperlight_unikraft::{DirEntry, FileStat, FsBackend, FsFuture, Mount};
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::{Duration, Instant};
+
+fn hostfs_dir() -> tempfile::TempDir {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, bytes) in [
+        ("ap-a.bin", "AAAA"),
+        ("ap-b.bin", "BBBB"),
+        ("bsp.bin", "bsp-data"),
+    ] {
+        std::fs::write(dir.path().join(name), bytes).unwrap();
+    }
+    dir
+}
+
+/// A directory backend (flat names only) that gates only the first chunk
+/// (offset 0) of `ap-a.bin` and `ap-b.bin`: each records its arrival in a
+/// latched mask and waits, at most 5 s, until both have arrived, else EIO.
+/// The latch is never cleared, so no sleep is needed to keep the overlap
+/// visible, and every other read is served at once. `released` counts the
+/// reads that saw both arrivals, which only happens if the host ran the two
+/// calls at the same time.
+struct Rendezvous {
+    root: std::path::PathBuf,
+    arrived: AtomicU32,
+    released: AtomicU32,
+}
+
+impl Rendezvous {
+    fn path(&self, path: &str) -> io::Result<std::path::PathBuf> {
+        if path.contains("..") || path.contains('/') {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        Ok(self.root.join(path))
+    }
+
+    fn meet(&self, path: &str, offset: u64) -> io::Result<()> {
+        let bit = match (path, offset) {
+            ("ap-a.bin", 0) => 1,
+            ("ap-b.bin", 0) => 2,
+            _ => return Ok(()),
+        };
+        self.arrived.fetch_or(bit, Ordering::SeqCst);
+        let start = Instant::now();
+        while self.arrived.load(Ordering::SeqCst) != 3 {
+            if start.elapsed() > Duration::from_secs(5) {
+                return Err(io::Error::other("no concurrent reader"));
+            }
+            std::thread::yield_now();
+        }
+        self.released.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+impl FsBackend for Rendezvous {
+    fn stat<'a>(&'a self, path: &'a str) -> FsFuture<'a, FileStat> {
+        Box::pin(async move {
+            let m = std::fs::metadata(self.path(path)?)?;
+            Ok(if m.is_dir() {
+                FileStat::dir(0o755)
+            } else {
+                FileStat::file(m.len(), 0o644)
+            })
+        })
+    }
+    fn read<'a>(&'a self, path: &'a str, offset: u64, buf: &'a mut [u8]) -> FsFuture<'a, usize> {
+        Box::pin(async move {
+            let full = self.path(path)?;
+            self.meet(path, offset)?;
+            let data = std::fs::read(&full)?;
+            let from = (offset as usize).min(data.len());
+            let n = (data.len() - from).min(buf.len());
+            buf[..n].copy_from_slice(&data[from..from + n]);
+            Ok(n)
+        })
+    }
+    fn write<'a>(&'a self, path: &'a str, offset: Option<u64>, data: &'a [u8]) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            use std::io::{Seek, SeekFrom, Write};
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .append(offset.is_none())
+                .open(self.path(path)?)?;
+            if let Some(o) = offset {
+                f.seek(SeekFrom::Start(o))?;
+            }
+            f.write_all(data)
+        })
+    }
+    fn create_dir<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(io::ErrorKind::PermissionDenied.into()) })
+    }
+    fn remove<'a>(&'a self, path: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async move { std::fs::remove_file(self.path(path)?) })
+    }
+    fn truncate<'a>(&'a self, path: &'a str, len: u64) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(self.path(path)?)?
+                .set_len(len)
+        })
+    }
+    fn list<'a>(&'a self, _: &'a str) -> FsFuture<'a, Vec<DirEntry>> {
+        Box::pin(async move {
+            let mut out = Vec::new();
+            for e in std::fs::read_dir(&self.root)? {
+                let e = e?;
+                out.push(DirEntry::new(
+                    e.file_name().to_string_lossy().into_owned(),
+                    e.file_type()?.is_dir(),
+                ));
+            }
+            Ok(out)
+        })
+    }
+    fn rename<'a>(&'a self, _: &'a str, _: &'a str) -> FsFuture<'a, ()> {
+        Box::pin(async { Err(io::ErrorKind::PermissionDenied.into()) })
+    }
+}
+
+/// The CPU of every line of the exact form `<head> cpu=<n> <tail>` (`tail`
+/// may be empty). A line that starts with `head` but does not parse is a
+/// failure, not a skip.
+fn cpu_lines(out: &str, head: &str, tail: &str) -> Vec<u32> {
+    let want = format!("{head} cpu=");
+    out.lines()
+        .filter(|l| l.starts_with(&want))
+        .map(|l| {
+            let rest = &l[want.len()..];
+            let (n, after) = rest.split_once(' ').unwrap_or((rest, ""));
+            assert_eq!(after, tail, "malformed line {l:?} in {out:?}");
+            n.parse().unwrap_or_else(|_| panic!("bad cpu in {l:?}"))
+        })
+        .collect()
+}
+
+async fn hostfs_run(n: u32, rw: Mount, ro: &std::path::Path) -> (i32, String) {
+    let path = std::env::var_os("HLUK_SMP_HOSTFS_KERNEL")
+        .expect("HLUK_SMP_HOSTFS_KERNEL must name the paired hostfs fixture kernel");
+    let mut sb = SandboxBuilder::from_kernel(path)
+        .scratch_mb(64)
+        .vcpus(n)
+        .mount(rw)
+        .mount(Mount::ro(ro, "/mnt/ro"))
+        .boot()
+        .unwrap();
+    let mut steps = 0;
+    let status = loop {
+        steps += 1;
+        assert!(steps < 5000, "the guest is spinning the host");
+        if let Yield::Exited { status } = sb.step().await.unwrap() {
+            break status;
+        }
+    };
+    (status, sb.drain_output() + &sb.drain_stderr())
+}
+
+#[tokio::test]
+async fn ap_hostfs_reads_writes_and_reports_errors_beside_the_bsp() {
+    for n in [2, 4, 8] {
+        let dir = hostfs_dir();
+        let ro = tempfile::tempdir().unwrap();
+        std::fs::write(ro.path().join("x"), "ro").unwrap();
+        let (status, out) = hostfs_run(n, Mount::rw(dir.path(), "/mnt/ap"), ro.path()).await;
+        eprintln!("vcpus={n}\n{out}");
+        assert_eq!(status, 0, "{out}");
+        assert!(out.lines().any(|l| l == "PASS"), "{out}");
+        for line in ["ap enoent errno=2", "ap erofs errno=30"] {
+            assert!(
+                out.lines().any(|l| l == line),
+                "missing {line:?} in {out:?}"
+            );
+        }
+        // Exactly one BSP success line, on CPU 0.
+        assert_eq!(cpu_lines(&out, "bsp", "read ok"), [0], "{out}");
+        for (head, tail) in [("ap read", "ok"), ("ap write", "ok")] {
+            let c = cpu_lines(&out, head, tail);
+            assert!(!c.is_empty(), "no {head} line in {out:?}");
+            assert!(c.iter().all(|&c| (1..n).contains(&c)), "{head}: {out}");
+        }
+        // Host-observed effects, not the guest's say-so.
+        assert_eq!(
+            std::fs::read(dir.path().join("ap-out.txt")).unwrap(),
+            b"from-ap"
+        );
+        assert_eq!(std::fs::read(ro.path().join("x")).unwrap(), b"ro");
+        assert!(!ro.path().join("ap-out.txt").exists());
+    }
+}
+
+#[tokio::test]
+async fn ap_hostfs_reads_overlap_in_the_host() {
+    // Two readers on different APs need at least two APs.
+    for n in [4, 8] {
+        let dir = hostfs_dir();
+        let ro = tempfile::tempdir().unwrap();
+        let backend = Arc::new(Rendezvous {
+            root: dir.path().to_owned(),
+            arrived: AtomicU32::new(0),
+            released: AtomicU32::new(0),
+        });
+        let mount = Mount::backend(backend.clone(), "/mnt/ap", false);
+        let (status, out) = hostfs_run(n, mount, ro.path()).await;
+        let released = backend.released.load(Ordering::SeqCst);
+        eprintln!("vcpus={n} released={released}\n{out}");
+        assert_eq!(status, 0, "{out}");
+        assert!(out.lines().any(|l| l == "PASS"), "{out}");
+        let a = cpu_lines_after(&out, "overlap file=ap-a.bin");
+        let b = cpu_lines_after(&out, "overlap file=ap-b.bin");
+        assert_eq!((a.len(), b.len()), (1, 1), "{out}");
+        for c in [a[0], b[0]] {
+            assert!((1..n).contains(&c), "not an AP: {out}");
+        }
+        assert_ne!(a[0], b[0], "same AP twice: {out}");
+        // Both gated reads left the latch having seen the other one.
+        assert_eq!(
+            released, 2,
+            "the host did not serve the reads at once: {out}"
+        );
+    }
+}
+
+fn cpu_lines_after(out: &str, head: &str) -> Vec<u32> {
+    cpu_lines(out, head, "")
+}
+
+// ── 1-to-1 PausedMachine live move, external quiescence & SMP litmus (#1–#3, #5, #6) ──
+
+mod stopped_machine_litmus {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, OnceLock, mpsc};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use hyperlight_unikraft::hyperlight_host::HyperlightError;
+    use hyperlight_unikraft::{
+        AppSandbox, Error, Exec, Mount, NetworkPolicy, SandboxBuilder, Yield,
+    };
+
+    const DEFAULT_NATIVE_SCRATCH_MB: usize = 24;
+
+    fn syscall_rootfs() -> PathBuf {
+        PathBuf::from(std::env::var_os("HLUK_SMP_SYSCALL_ROOTFS").expect("HLUK_SMP_SYSCALL_ROOTFS"))
+    }
+
+    fn litmus_vcpus() -> u32 {
+        let n: u32 = std::env::var("HLUK_SMP_VCPUS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2);
+        assert!(n >= 2, "SMP litmus requires at least 2 vCPUs, got {n}");
+        n
+    }
+
+    fn litmus_vcpu_sweep() -> Vec<u32> {
+        if std::env::var_os("HLUK_SMP_VCPUS").is_some() {
+            vec![litmus_vcpus()]
+        } else {
+            vec![2, 4, 8]
+        }
+    }
+
+    fn native_scratch_mb() -> usize {
+        std::env::var("HLUK_SMP_LITMUS1_SCRATCH_MB")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(DEFAULT_NATIVE_SCRATCH_MB)
+    }
+
+    fn syscall_kernel_base() -> SandboxBuilder {
+        match std::env::var_os("HLUK_SMP_SYSCALL_KERNEL") {
+            Some(kernel) => SandboxBuilder::from_kernel(&kernel).smp_cpl0_syscalls(true),
+            #[cfg(feature = "smp-embedded-guest")]
+            None => SandboxBuilder::from_embedded_smp_cpl0(),
+            #[cfg(not(feature = "smp-embedded-guest"))]
+            None => panic!(
+                "HLUK_SMP_SYSCALL_KERNEL must name the unified elfloader_hyperlight-x86_64 \
+                 (or enable `smp-embedded-guest`)"
+            ),
+        }
+    }
+
+    fn syscall_python_builder(rootfs: &Path, vcpus: u32) -> SandboxBuilder {
+        syscall_kernel_base()
+            .initrd(rootfs)
+            .scratch_mb(256)
+            .vcpus(vcpus)
+            .echo_output(false)
+    }
+
+    fn native_litmus_builder(cpio: &Path, vcpus: u32, scratch_mb: usize) -> SandboxBuilder {
+        syscall_kernel_base()
+            .initrd(cpio)
+            .scratch_mb(scratch_mb)
+            .vcpus(vcpus)
+            .echo_output(false)
+    }
+
+    fn step_live_move(
+        sb: &mut AppSandbox,
+        handle: &mut Arc<dyn hyperlight_unikraft::hyperlight_host::hypervisor::InterruptHandle>,
+        (step_idx, total_steps): (usize, usize),
+        (restore_period, resume_period): (usize, usize),
+        vcpus: u32,
+        make_builder: impl FnOnce() -> SandboxBuilder,
+    ) {
+        if step_idx.is_multiple_of(restore_period) || step_idx == total_steps {
+            let paused = sb.pause_kvm_smp().unwrap();
+            assert_eq!(paused.num_vcpus(), vcpus);
+            *sb = make_builder().restore_paused_kvm_smp(paused).unwrap();
+            *handle = sb.interrupt_handle();
+        } else if step_idx.is_multiple_of(resume_period) {
+            let paused = sb.pause_kvm_smp().unwrap();
+            assert_eq!(paused.num_vcpus(), vcpus);
+            sb.resume_paused_kvm_smp(paused).unwrap();
+            assert!(!handle.dropped());
+        } else {
+            sb.move_kvm_smp().unwrap();
+            assert!(!handle.dropped());
+        }
+    }
+
+    fn parse_multi_vcpu_mask(hex: &str, vcpus: u32, context: &str) -> u32 {
+        let cpus = u32::from_str_radix(hex, 16)
+            .unwrap_or_else(|e| panic!("bad cpus hex {hex:?} in {context:?}: {e}"));
+        let valid_mask = (1u32 << vcpus) - 1;
+        assert_eq!(
+            cpus & !valid_mask,
+            0,
+            "CPU mask 0x{cpus:x} exceeds {vcpus}-vCPU mask 0x{valid_mask:x}: {context:?}"
+        );
+        assert!(
+            cpus.count_ones() >= 2,
+            "expected >= 2 vCPUs at vcpus={vcpus}, got 0x{cpus:x}: {context:?}"
+        );
+        cpus
+    }
+
+    fn pack_driver_cpio(elf_bytes: &[u8]) -> Vec<u8> {
+        use super::push_cpio_entry;
+        let mut out = Vec::with_capacity(elf_bytes.len() + 2048);
+        push_cpio_entry(&mut out, 1, 0o040755, 2, ".", b"");
+        push_cpio_entry(&mut out, 2, 0o041777, 2, "tmp", b"");
+        push_cpio_entry(&mut out, 3, 0o040755, 2, "usr", b"");
+        push_cpio_entry(&mut out, 4, 0o040755, 2, "usr/local", b"");
+        push_cpio_entry(&mut out, 5, 0o040755, 2, "usr/local/bin", b"");
+        push_cpio_entry(
+            &mut out,
+            6,
+            0o100755,
+            1,
+            "usr/local/bin/hl_litmusdriver",
+            elf_bytes,
+        );
+        push_cpio_entry(&mut out, 0, 0, 1, "TRAILER!!!", b"");
+        out
+    }
+
+    /// Compile `tests/fixtures/smp/hl_litmusdriver.rs` once offline into a static-PIE
+    /// Linux x86-64 ELF and wrap it in a `newc` CPIO archive (`HLUK_SMP_LITMUS_CPIO` overrides).
+    fn litmus_driver_cpio() -> &'static Path {
+        static CPIO_PATH: OnceLock<PathBuf> = OnceLock::new();
+        CPIO_PATH
+            .get_or_init(|| {
+                if let Some(existing) = std::env::var_os("HLUK_SMP_LITMUS_CPIO") {
+                    return PathBuf::from(existing);
+                }
+                let src = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("tests/fixtures/smp/hl_litmusdriver.rs");
+                let out_dir =
+                    std::env::temp_dir().join(format!("hluk-litmusdriver-{}", std::process::id()));
+                std::fs::create_dir_all(&out_dir).unwrap();
+                let elf_path = out_dir.join("hl_litmusdriver.elf");
+                let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+                let musl_status = Command::new(&rustc)
+                    .args([
+                        "--edition=2024",
+                        "-O",
+                        "-D",
+                        "warnings",
+                        "--target=x86_64-unknown-linux-musl",
+                        "-C",
+                        "linker=rust-lld",
+                        "-C",
+                        "link-self-contained=no",
+                        "-C",
+                        "panic=abort",
+                        "-C",
+                        "relocation-model=pie",
+                        "-C",
+                        "link-arg=-pie",
+                        "-C",
+                        "link-arg=--no-dynamic-linker",
+                        "-C",
+                        "link-arg=-z",
+                        "-C",
+                        "link-arg=norelro",
+                        "-C",
+                        "link-arg=-e_start",
+                        "-C",
+                        "strip=symbols",
+                    ])
+                    .arg(&src)
+                    .arg("-o")
+                    .arg(&elf_path)
+                    .status();
+
+                if !musl_status.is_ok_and(|s| s.success()) {
+                    let host_out = Command::new(&rustc)
+                        .args([
+                            "--edition=2024",
+                            "-O",
+                            "-D",
+                            "warnings",
+                            "-C",
+                            "panic=abort",
+                            "-C",
+                            "relocation-model=pie",
+                            "-C",
+                            "link-arg=-nostdlib",
+                            "-C",
+                            "link-arg=-static-pie",
+                            "-C",
+                            "link-arg=-Wl,--no-dynamic-linker,-z,norelro,-e,_start",
+                            "-C",
+                            "strip=symbols",
+                        ])
+                        .arg(&src)
+                        .arg("-o")
+                        .arg(&elf_path)
+                        .output()
+                        .expect("invoke rustc for hl_litmusdriver.rs");
+                    assert!(
+                        host_out.status.success(),
+                        "failed to compile hl_litmusdriver.rs:\n{}",
+                        String::from_utf8_lossy(&host_out.stderr)
+                    );
+                }
+
+                let elf_bytes = std::fs::read(&elf_path).unwrap();
+                let cpio_bytes = pack_driver_cpio(&elf_bytes);
+                let cpio_path = out_dir.join("litmusdriver.cpio");
+                std::fs::write(&cpio_path, cpio_bytes).unwrap();
+                cpio_path
+            })
+            .as_path()
+    }
+
+    /// External-resource quiescence check: an SMP sandbox with `fs_*` and `net_*`
+    /// registered permits `move_kvm_smp`, `pause_kvm_smp`, and
+    /// `restore_paused_kvm_smp` when all guest handles are closed, and refuses
+    /// deterministically while a guest socket descriptor is open without
+    /// poisoning the source sandbox.
+    #[tokio::test]
+    async fn smp_live_move_refuses_open_socket_until_closed() {
+        let rootfs = syscall_rootfs();
+        let vcpus = litmus_vcpus();
+        let mnt = tempfile::tempdir().unwrap();
+        std::fs::write(mnt.path().join("seed.txt"), b"ok\n").unwrap();
+
+        let make = || {
+            syscall_python_builder(&rootfs, vcpus)
+                .mount(Mount::rw(mnt.path(), "/mnt/work"))
+                .network(NetworkPolicy::AllowAll)
+        };
+        let mut sb = make().boot().unwrap();
+        sb.run("import socket; state = 100").await.unwrap();
+
+        // All handles closed: 1-to-1 in-place move succeeds.
+        sb.move_kvm_smp().unwrap();
+
+        // Open a guest socket and leave it open across the boundary.
+        sb.run("sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); state += 1")
+            .await
+            .unwrap();
+
+        for err in [
+            sb.move_kvm_smp().unwrap_err(),
+            sb.pause_kvm_smp().unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Error::Hyperlight(HyperlightError::InvalidPausedMachine { .. })
+                ),
+                "expected quiescence InvalidPausedMachine refusal, got: {err:?}"
+            );
+        }
+
+        // Source remains healthy after preflight refusal. Unikraft's
+        // `hostsock_wait_loop` holds a transient `hs_snapshot` reference across
+        // its queued `net_poll`, so the quiescence guard keeps refusing after
+        // `sock.close()` until bounded idle `step()` turns retire `net_poll`,
+        // `net_close`, and the waiter's final `net_wait` park.
+        sb.run("sock.close(); state += 1").await.unwrap();
+        assert!(!sb.is_external_resources_quiesced());
+        assert!(matches!(
+            sb.move_kvm_smp().unwrap_err(),
+            Error::Hyperlight(HyperlightError::InvalidPausedMachine { .. })
+        ));
+        let mut drain_steps = 0usize;
+        while !sb.is_external_resources_quiesced() {
+            assert!(
+                drain_steps < 6,
+                "hostsock waiter did not quiesce after {drain_steps} steps"
+            );
+            assert_eq!(sb.step().await.unwrap(), Yield::Blocked { until: None });
+            drain_steps += 1;
+        }
+        assert!(drain_steps >= 1);
+        sb.move_kvm_smp().unwrap();
+
+        let paused = sb.pause_kvm_smp().unwrap();
+        assert_eq!(paused.num_vcpus(), vcpus);
+        let mut sb = make().restore_paused_kvm_smp(paused).unwrap();
+        sb.run("with open('/mnt/work/seed.txt') as f: tag = f.read().strip()\nprint(f'state={state}:{tag}')")
+            .await
+            .unwrap();
+        let out = sb.drain_output();
+        assert!(out.contains("state=102:ok"), "{out:?}");
+    }
+
+    async fn run_native_litmus_1_mmap_dontneed_moves(iters: usize) {
+        let cpio = litmus_driver_cpio();
+        let vcpus = litmus_vcpus();
+        let scratch_mb = native_scratch_mb();
+        let want_mask = format!("cpus=0x{:x}", (1u32 << vcpus) - 1);
+
+        let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+            .boot()
+            .unwrap();
+        sb.run(format!("spawn {vcpus}")).await.unwrap();
+        let spawn_out = sb.drain_output();
+        assert!(
+            spawn_out.contains(&format!("spawned:{vcpus}:{want_mask}")),
+            "expected all {vcpus} vCPUs populated, got {spawn_out:?}"
+        );
+
+        // Verify `GuestConfig.result` survives `pause_kvm_smp` -> `restore_paused_kvm_smp`.
+        sb.submit(Exec::Call {
+            function: "echo".into(),
+            input: "paused-call-result".into(),
+        })
+        .unwrap();
+        let paused_call = sb.pause_kvm_smp().unwrap();
+        sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+            .restore_paused_kvm_smp(paused_call)
+            .unwrap();
+        assert_eq!(sb.step().await.unwrap(), Yield::CallDone);
+        assert_eq!(
+            sb.take_result().as_deref(),
+            Some(&b"paused-call-result"[..])
+        );
+
+        let mut handle = sb.interrupt_handle();
+        let loop_start = Instant::now();
+        sb.submit(format!("litmus1 {iters}")).unwrap();
+
+        let mut move_us = Vec::with_capacity(iters);
+        let mut finished = false;
+        for move_idx in 1..=iters {
+            if move_idx == 1 {
+                assert!(matches!(
+                    sb.snapshot(),
+                    Err(Error::Vcpus { requested, .. }) if requested == vcpus
+                ));
+            }
+
+            let t_move = Instant::now();
+            step_live_move(
+                &mut sb,
+                &mut handle,
+                (move_idx, iters),
+                (64, 4),
+                vcpus,
+                || native_litmus_builder(cpio, vcpus, scratch_mb),
+            );
+            move_us.push(t_move.elapsed().as_micros() as u64);
+
+            match sb.step().await.unwrap() {
+                Yield::Blocked { .. } => {}
+                Yield::CallDone => {
+                    finished = true;
+                    assert_eq!(
+                        move_idx, iters,
+                        "litmus1 finished early at move {move_idx}/{iters}"
+                    );
+                    break;
+                }
+                other => panic!("unexpected litmus1 yield at move {move_idx}: {other:?}"),
+            }
+        }
+
+        while !finished {
+            match sb.step().await.unwrap() {
+                Yield::Blocked { .. } => {}
+                Yield::CallDone => finished = true,
+                other => panic!("unexpected terminal litmus1 yield: {other:?}"),
+            }
+        }
+        let loop_s = loop_start.elapsed().as_secs_f64();
+
+        let out = sb.drain_output();
+        let want = format!("litmus1-ok:{iters}:{want_mask}");
+        assert!(out.contains(&want), "want {want:?}, got {out:?}");
+        let res = String::from_utf8(sb.take_result().unwrap_or_default()).unwrap();
+        assert!(res.contains(&want), "want result {want:?}, got {res:?}");
+
+        move_us.sort_unstable();
+        let sum_us: u128 = move_us.iter().map(|&x| u128::from(x)).sum();
+        let mean_ms = (sum_us as f64 / move_us.len() as f64) / 1_000.0;
+        let min_ms = move_us[0] as f64 / 1_000.0;
+        let p50_ms = move_us[move_us.len() / 2] as f64 / 1_000.0;
+        let p95_ms = move_us[(move_us.len() * 95) / 100] as f64 / 1_000.0;
+        let p99_ms = move_us[(move_us.len() * 99) / 100] as f64 / 1_000.0;
+        let max_ms = *move_us.last().unwrap() as f64 / 1_000.0;
+        let move_only_s = sum_us as f64 / 1_000_000.0;
+        let moves_per_s = iters as f64 / move_only_s.max(1e-9);
+        println!(
+            "LITMUS1_SUMMARY vcpus={vcpus} scratch_mb={scratch_mb} iters={iters} loop_s={loop_s:.3} move_only_s={move_only_s:.3} moves_per_s={moves_per_s:.2} mean_ms={mean_ms:.3} min_ms={min_ms:.3} p50_ms={p50_ms:.3} p95_ms={p95_ms:.3} p99_ms={p99_ms:.3} max_ms={max_ms:.3} spawn={:?} guest={:?}",
+            spawn_out.trim(),
+            out.trim()
+        );
+
+        sb.run("shutdown").await.unwrap();
+    }
+
+    /// Litmus #1, fast native smoke selector.
+    #[tokio::test]
+    async fn smp_litmus_1_mmap_munmap_dontneed_smoke() {
+        run_native_litmus_1_mmap_dontneed_moves(32).await;
+    }
+
+    /// Litmus #1, full default (10,000 moves on compact 24 MiB scratch with
+    /// GIL-free persistent OS threads across all vCPUs; override via
+    /// `HLUK_SMP_LITMUS1_ITERS`).
+    #[tokio::test]
+    async fn smp_litmus_1_mmap_munmap_dontneed_across_live_moves() {
+        let iters: usize = std::env::var("HLUK_SMP_LITMUS1_ITERS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(10_000);
+        assert!(iters >= 1, "HLUK_SMP_LITMUS1_ITERS must be >= 1");
+        run_native_litmus_1_mmap_dontneed_moves(iters).await;
+    }
+
+    fn next_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    fn kill_running_call(mut sb: AppSandbox, code: String, delay: Duration) -> AppSandbox {
+        let handle = sb.interrupt_handle();
+        let done = Arc::new(AtomicBool::new(false));
+        let killer = {
+            let done = done.clone();
+            thread::spawn(move || {
+                thread::sleep(delay);
+                while !done.load(Ordering::Acquire) && !handle.kill() {
+                    thread::sleep(Duration::from_millis(2));
+                }
+            })
+        };
+
+        let (tx, rx) = mpsc::channel();
+        let runner = thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let res = rt.block_on(sb.run(code));
+            let _ = tx.send((sb, res));
+        });
+
+        let (sb, res) = match rx.recv_timeout(Duration::from_secs(60)) {
+            Ok(pair) => pair,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                done.store(true, Ordering::Release);
+                let _ = killer.join();
+                panic!("killed SMP call did not return within 60s");
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                done.store(true, Ordering::Release);
+                let _ = killer.join();
+                std::panic::resume_unwind(runner.join().unwrap_err());
+            }
+        };
+        done.store(true, Ordering::Release);
+        killer.join().unwrap();
+        runner.join().unwrap();
+
+        let err = res.expect_err("spinning workload returned without cancellation");
+        assert!(
+            matches!(
+                err,
+                Error::Hyperlight(HyperlightError::ExecutionCanceledByHost())
+            ),
+            "expected ExecutionCanceledByHost, got: {err:?}"
+        );
+        sb
+    }
+
+    fn parse_ap_hostfs_probe(out: &str) -> (usize, usize) {
+        let line = out
+            .lines()
+            .find(|l| l.starts_with("ap-hostfs:"))
+            .unwrap_or_else(|| panic!("missing ap-hostfs line in {out:?}"));
+        let mut ok = None;
+        let mut eio = None;
+        for part in line.split(':') {
+            if let Some(v) = part.strip_prefix("ok=") {
+                ok = v.parse().ok();
+            } else if let Some(v) = part.strip_prefix("eio=") {
+                eio = v.parse().ok();
+            }
+        }
+        (
+            ok.unwrap_or_else(|| panic!("bad ok count in {line:?}")),
+            eio.unwrap_or_else(|| panic!("bad eio count in {line:?}")),
+        )
+    }
+
+    fn expected_pipeline_xor_fnv(waves: u64, pipes: usize) -> u64 {
+        const PIPELINE_BYTES: u64 = 16_384;
+        fn xorshift(state: &mut u64) -> u64 {
+            let mut x = *state;
+            if x == 0 {
+                x = 0x9e37_79b9_7f4a_7c15;
+            }
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            *state = x;
+            x
+        }
+        fn one_fnv(seed: u64, nbytes: u64) -> u64 {
+            let mut rng = seed;
+            let mut hash = 0xcbf2_9ce4_8422_2325u64;
+            let mut idx = 0u64;
+            while idx < nbytes {
+                let word = xorshift(&mut rng).to_le_bytes();
+                let mut k = 0usize;
+                while k < 8 && idx < nbytes {
+                    let b =
+                        word[k].rotate_left(3) ^ ((seed as u8).wrapping_add((idx & 0xff) as u8));
+                    hash ^= u64::from(b);
+                    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+                    idx += 1;
+                    k += 1;
+                }
+            }
+            hash
+        }
+
+        let mut xor_fnv = 0u64;
+        for wave in 1..=waves {
+            for p in 0..pipes {
+                let seed = wave
+                    .wrapping_mul(1_009)
+                    .wrapping_add((p as u64).wrapping_mul(9_176))
+                    .wrapping_add(0x5eed);
+                xor_fnv ^= one_fnv(seed, PIPELINE_BYTES);
+            }
+        }
+        xor_fnv
+    }
+
+    /// Litmus #2: tight `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_REQUEUE`, and
+    /// `FUTEX_CMP_REQUEUE` ping-pong across 2, 4, and 8 vCPUs, including 1-to-1
+    /// `PausedMachine` moves while all worker threads are requeued onto a
+    /// destination futex queue.
+    #[tokio::test]
+    async fn smp_litmus_2_futex_wait_wake_requeue_ping_pong() {
+        let cpio = litmus_driver_cpio();
+        let scratch_mb = native_scratch_mb();
+        let rounds: usize = std::env::var("HLUK_SMP_LITMUS2_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64);
+        let moves: usize = std::env::var("HLUK_SMP_LITMUS2_MOVES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(16);
+        assert!(rounds >= 1 && moves >= 1);
+
+        for vcpus in litmus_vcpu_sweep() {
+            let t0 = Instant::now();
+            let want_mask = format!("cpus=0x{:x}", (1u32 << vcpus) - 1);
+            let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+                .boot()
+                .unwrap();
+            sb.run(format!("spawn {vcpus}")).await.unwrap();
+            let spawn_out = sb.drain_output();
+            assert!(
+                spawn_out.contains(&format!("spawned:{vcpus}:{want_mask}")),
+                "vcpus={vcpus}: {spawn_out:?}"
+            );
+
+            let mut handle = sb.interrupt_handle();
+            sb.submit(format!("litmus2 {rounds} {moves}")).unwrap();
+
+            let mut finished = false;
+            for move_idx in 1..=moves {
+                step_live_move(
+                    &mut sb,
+                    &mut handle,
+                    (move_idx, moves),
+                    (8, 2),
+                    vcpus,
+                    || native_litmus_builder(cpio, vcpus, scratch_mb),
+                );
+
+                match sb.step().await.unwrap() {
+                    Yield::Blocked { .. } => {}
+                    Yield::CallDone => {
+                        finished = true;
+                        assert_eq!(
+                            move_idx, moves,
+                            "litmus2 finished early at move {move_idx}/{moves}"
+                        );
+                        break;
+                    }
+                    other => panic!("unexpected litmus2 yield at move {move_idx}: {other:?}"),
+                }
+            }
+            while !finished {
+                match sb.step().await.unwrap() {
+                    Yield::Blocked { .. } => {}
+                    Yield::CallDone => finished = true,
+                    other => panic!("unexpected terminal litmus2 yield: {other:?}"),
+                }
+            }
+
+            let out = sb.drain_output();
+            let want = format!("litmus2-ok:rounds={rounds}:moves={moves}:{want_mask}");
+            assert!(out.contains(&want), "want {want:?}, got {out:?}");
+            sb.run("shutdown").await.unwrap();
+            println!(
+                "LITMUS2_SUMMARY vcpus={vcpus} rounds={rounds} moves={moves} wall_s={:.3} guest={:?}",
+                t0.elapsed().as_secs_f64(),
+                out.trim()
+            );
+        }
+    }
+
+    /// Litmus #3: concurrent `timerfd_create` / `timerfd_settime` / `read`,
+    /// cross-vCPU thread cancellation + `CLONE_CHILD_CLEARTID` join, and
+    /// `vfork` + `execve` across 2, 4, and 8 vCPUs, verified across `move_kvm_smp`
+    /// and `pause_kvm_smp` -> `restore_paused_kvm_smp`.
+    #[tokio::test]
+    async fn smp_litmus_3_remote_thread_termination_timerfd_and_execve() {
+        let cpio = litmus_driver_cpio();
+        let rounds: u64 = std::env::var("HLUK_SMP_LITMUS3_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(6);
+        assert!(rounds >= 2);
+        let scratch_mb = 64usize;
+
+        for vcpus in litmus_vcpu_sweep() {
+            let t0 = Instant::now();
+            let want_mask = format!("cpus=0x{:x}", (1u32 << vcpus) - 1);
+            let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+                .boot()
+                .unwrap();
+
+            sb.run(format!("litmus3 {vcpus} {rounds}")).await.unwrap();
+            let out1 = sb.drain_output();
+            assert!(
+                out1.contains(&format!("litmus3-ok:rounds={rounds}:")) && out1.contains(&want_mask),
+                "vcpus={vcpus} batch1: {out1:?}"
+            );
+            assert!(sb.is_external_resources_quiesced());
+            sb.move_kvm_smp().unwrap();
+
+            sb.run(format!("litmus3 {vcpus} {rounds}")).await.unwrap();
+            let out2 = sb.drain_output();
+            assert!(
+                out2.contains(&format!("litmus3-ok:rounds={rounds}:")) && out2.contains(&want_mask),
+                "vcpus={vcpus} batch2: {out2:?}"
+            );
+            assert!(sb.is_external_resources_quiesced());
+
+            let paused = sb.pause_kvm_smp().unwrap();
+            let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+                .restore_paused_kvm_smp(paused)
+                .unwrap();
+            sb.run(format!("litmus3 {vcpus} 2")).await.unwrap();
+            let out3 = sb.drain_output();
+            assert!(
+                out3.contains("litmus3-ok:rounds=2:") && out3.contains(&want_mask),
+                "vcpus={vcpus} batch3: {out3:?}"
+            );
+            println!(
+                "LITMUS3_SUMMARY vcpus={vcpus} rounds_per_batch={rounds} wall_s={:.3} batch1={:?} batch2={:?}",
+                t0.elapsed().as_secs_f64(),
+                out1.trim(),
+                out2.trim()
+            );
+        }
+    }
+
+    /// Litmus #5: lock-free concurrent multi-stage `pipe2` + `CLONE_THREAD` +
+    /// `vfork` + `execve` `stage_a | stage_b | stage_c` pipelines placed across
+    /// `0..vcpus - 1` (`2`, `4`, and `8` vCPUs) alongside background
+    /// `mmap(NULL, 16..64 KiB)`/`munmap` churn and cross-owner VMA fence
+    /// verification, checking byte count, FNV-1a checksum, churn progress, and
+    /// multi-vCPU stage bitmasks (`cpus.count_ones() >= 2`) across fresh boot,
+    /// `move_kvm_smp`, and `pause_kvm_smp` -> `restore_paused_kvm_smp`.
+    #[tokio::test]
+    async fn smp_litmus_5_vfork_execve_parallel_pipelines() {
+        fn assert_litmus5_multi_vcpu(out: &str, want_prefix: &str, vcpus: u32) -> (u64, u32) {
+            let line = out
+                .lines()
+                .find(|l| l.starts_with(want_prefix))
+                .unwrap_or_else(|| panic!("want prefix {want_prefix:?}, got {out:?}"));
+            let tail = line
+                .strip_prefix(want_prefix)
+                .unwrap_or_else(|| panic!("bad litmus5 line {line:?}"));
+            let (churn_str, hex) = tail
+                .split_once(":cpus=0x")
+                .unwrap_or_else(|| panic!("missing :cpus=0x in {line:?}"));
+            let churn: u64 = churn_str
+                .parse()
+                .unwrap_or_else(|e| panic!("bad churn count {churn_str:?} in {line:?}: {e}"));
+            assert!(
+                churn >= 1,
+                "expected >= 1 concurrent mmap(NULL)/munmap churn cycle: {line:?}"
+            );
+            (churn, parse_multi_vcpu_mask(hex, vcpus, line))
+        }
+
+        let cpio = litmus_driver_cpio();
+        let waves: u64 = std::env::var("HLUK_SMP_LITMUS5_WAVES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        assert!(waves >= 1);
+        // Each concurrent `execve` allocates `8 MiB + header` (`16 MiB` order-12 block
+        // in `ukallocbbuddy`); 9 stages + PID 1 = `160 MiB`, fitting inside `256 MiB`
+        // scratch (`75%` `GetPagingBudget` = `192 MiB`) while `SparsePageBlob` elides
+        // untouched zero pages during `PausedMachine` moves.
+        let scratch_mb = 256usize;
+
+        for vcpus in litmus_vcpu_sweep() {
+            let t0 = Instant::now();
+            let pipes: usize = std::env::var("HLUK_SMP_LITMUS5_PIPES")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| (vcpus as usize).clamp(2, 3));
+            let want_bytes = waves * (pipes as u64) * 16_384;
+            let want_fnv = expected_pipeline_xor_fnv(waves, pipes);
+            let want_prefix = format!(
+                "litmus5-ok:waves={waves}:pipes={pipes}:bytes={want_bytes}:xor_fnv=0x{want_fnv:x}:churn="
+            );
+
+            let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+                .boot()
+                .unwrap();
+            sb.run(format!("litmus5 {waves} {pipes}")).await.unwrap();
+            let out1 = sb.drain_output();
+            let (churn1, cpus1) = assert_litmus5_multi_vcpu(&out1, &want_prefix, vcpus);
+            assert!(sb.is_external_resources_quiesced());
+
+            sb.move_kvm_smp().unwrap();
+            sb.run(format!("litmus5 {waves} {pipes}")).await.unwrap();
+            let out2 = sb.drain_output();
+            let (churn2, cpus2) = assert_litmus5_multi_vcpu(&out2, &want_prefix, vcpus);
+            assert!(sb.is_external_resources_quiesced());
+
+            let paused = sb.pause_kvm_smp().unwrap();
+            let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+                .restore_paused_kvm_smp(paused)
+                .unwrap();
+            let post_want_fnv = expected_pipeline_xor_fnv(1, pipes);
+            let post_want_prefix = format!(
+                "litmus5-ok:waves=1:pipes={pipes}:bytes={}:xor_fnv=0x{post_want_fnv:x}:churn=",
+                (pipes as u64) * 16_384
+            );
+            sb.run(format!("litmus5 1 {pipes}")).await.unwrap();
+            let out3 = sb.drain_output();
+            let (churn3, cpus3) = assert_litmus5_multi_vcpu(&out3, &post_want_prefix, vcpus);
+            assert!(sb.is_external_resources_quiesced());
+            println!(
+                "LITMUS5_SUMMARY vcpus={vcpus} waves={waves} pipes={pipes} churn_total={} cpus=0x{:x} wall_s={:.3} guest={:?}",
+                churn1 + churn2 + churn3,
+                cpus1 | cpus2 | cpus3,
+                t0.elapsed().as_secs_f64(),
+                out2.trim()
+            );
+        }
+    }
+
+    /// Cross-owner single-VAS VMA fence: across `2`, `4`, and `8` vCPUs
+    /// (and across `move_kvm_smp` and `pause_kvm_smp` -> `restore_paused_kvm_smp`),
+    /// PID 1 maps 2-page `PROT_READ | PROT_WRITE` sentinel regions and spawns
+    /// `vfork` + `execve("--fence-probe", addr, len)` child processes (each with its
+    /// own `mmap_owner`) that verify `-EPERM` (`-1`) on cross-owner `munmap`,
+    /// anonymous `MAP_FIXED`, file-backed `MAP_PRIVATE | MAP_FIXED`
+    /// (`do_mmap_private_copy`), `mprotect`, `madvise(MADV_DONTNEED)`, and `mremap`
+    /// shrink, plus `-ENOMEM` (`-12`) on `mremap(..., MREMAP_MAYMOVE)` grow, while
+    /// PID 1 verifies every sentinel word remains intact, writable, and unmappable.
+    #[tokio::test]
+    async fn smp_cross_owner_vma_fence() {
+        fn assert_fence_multi_vcpu(out: &str, want_prefix: &str, vcpus: u32) -> u32 {
+            let line = out
+                .lines()
+                .find(|l| l.starts_with(want_prefix))
+                .unwrap_or_else(|| panic!("want prefix {want_prefix:?}, got {out:?}"));
+            let hex = line
+                .strip_prefix(want_prefix)
+                .unwrap_or_else(|| panic!("bad fence line {line:?}"));
+            parse_multi_vcpu_mask(hex, vcpus, line)
+        }
+
+        let cpio = litmus_driver_cpio();
+        let rounds: u64 = std::env::var("HLUK_SMP_FENCE_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(3);
+        assert!(rounds >= 1);
+        let scratch_mb = 256usize;
+
+        for vcpus in litmus_vcpu_sweep() {
+            let t0 = Instant::now();
+            let probes = 1 + u64::from(vcpus) * rounds;
+            let want_prefix =
+                format!("fence-ok:workers={vcpus}:rounds={rounds}:probes={probes}:cpus=0x");
+
+            let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+                .boot()
+                .unwrap();
+            sb.run(format!("fence {vcpus} {rounds}")).await.unwrap();
+            let out1 = sb.drain_output();
+            let cpus1 = assert_fence_multi_vcpu(&out1, &want_prefix, vcpus);
+            assert!(sb.is_external_resources_quiesced());
+
+            sb.move_kvm_smp().unwrap();
+            sb.run(format!("fence {vcpus} {rounds}")).await.unwrap();
+            let out2 = sb.drain_output();
+            let cpus2 = assert_fence_multi_vcpu(&out2, &want_prefix, vcpus);
+            assert!(sb.is_external_resources_quiesced());
+
+            let paused = sb.pause_kvm_smp().unwrap();
+            let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
+                .restore_paused_kvm_smp(paused)
+                .unwrap();
+            let post_probes = 1 + u64::from(vcpus);
+            let post_prefix =
+                format!("fence-ok:workers={vcpus}:rounds=1:probes={post_probes}:cpus=0x");
+            sb.run(format!("fence {vcpus} 1")).await.unwrap();
+            let out3 = sb.drain_output();
+            let cpus3 = assert_fence_multi_vcpu(&out3, &post_prefix, vcpus);
+            assert!(sb.is_external_resources_quiesced());
+
+            println!(
+                "FENCE_SUMMARY vcpus={vcpus} rounds={rounds} cpus=0x{:x} wall_s={:.3} guest={:?}",
+                cpus1 | cpus2 | cpus3,
+                t0.elapsed().as_secs_f64(),
+                out2.trim()
+            );
+        }
+    }
+
+    async fn run_native_litmus_6_random_kill_recovery(rounds: usize, mut rng: u64) {
+        let cpio = litmus_driver_cpio();
+        let vcpus = litmus_vcpus();
+        let scratch_mb = native_scratch_mb();
+        let want_mask = format!("cpus=0x{:x}", (1u32 << vcpus) - 1);
+        let mnt = tempfile::tempdir().unwrap();
+        std::fs::write(mnt.path().join("probe.txt"), b"probe\n").unwrap();
+
+        let builder = || {
+            native_litmus_builder(cpio, vcpus, scratch_mb)
+                .mount(Mount::ro(mnt.path(), "/mnt/litmus6"))
+                .async_host_function("litmus_ping", |arg| async move {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    Ok(format!("pong:{arg}"))
+                })
+        };
+
+        let mut victim = builder().boot().unwrap();
+        victim.run(format!("spawn {vcpus}")).await.unwrap();
+        let _ = victim.drain_output();
+        victim.run("probe_ap_hostfs").await.unwrap();
+        let probe_out = victim.drain_output();
+        let (ap_ok, ap_eio) = parse_ap_hostfs_probe(&probe_out);
+        assert_eq!(
+            (ap_ok, ap_eio),
+            ((vcpus - 1) as usize, 0),
+            "every AP must succeed on hostfs with zero -EIO: {probe_out:?}"
+        );
+        // Persistent InterruptHandle cloned once across all kill/resume cycles.
+        let persistent_handle = victim.interrupt_handle();
+        assert!(!persistent_handle.dropped());
+
+        for round in 0..rounds {
+            // Produce one fresh linear PausedMachine token for this recovery epoch.
+            let mut ckpt_sb = builder().boot().unwrap();
+            ckpt_sb.run(format!("spawn {vcpus}")).await.unwrap();
+            ckpt_sb.run(format!("ckpt {round}")).await.unwrap();
+            let ckpt_out = ckpt_sb.drain_output();
+            assert!(
+                ckpt_out.contains(&format!("ckpt-ok:{round}:{want_mask}")),
+                "round {round}: {ckpt_out:?}"
+            );
+            let fresh_paused = if round % 2 == 1 {
+                // Exercise `pause_kvm_smp` -> `restore_paused_kvm_smp` chaining without token reuse.
+                let hop = ckpt_sb.pause_kvm_smp().unwrap();
+                let mut chained = builder().restore_paused_kvm_smp(hop).unwrap();
+                chained.run(format!("ckpt {round}")).await.unwrap();
+                let _ = chained.drain_output();
+                chained.pause_kvm_smp().unwrap()
+            } else {
+                ckpt_sb.pause_kvm_smp().unwrap()
+            };
+
+            let workload = match round % 3 {
+                0 => "storm_compute",
+                1 => "storm_ipi_isr",
+                _ => "storm_host_calls",
+            };
+            let delay_us = 500 + (next_u64(&mut rng) % 14_500);
+            victim = kill_running_call(
+                victim,
+                workload.to_string(),
+                Duration::from_micros(delay_us),
+            );
+            assert!(!persistent_handle.dropped());
+
+            // Recover `victim` in place onto the fresh PausedMachine under the same InterruptHandle.
+            victim.resume_paused_kvm_smp(fresh_paused).unwrap();
+            assert!(Arc::ptr_eq(&persistent_handle, &victim.interrupt_handle()));
+            assert!(!persistent_handle.dropped());
+
+            victim.run(format!("verify_ckpt {round}")).await.unwrap();
+            let out = victim.drain_output();
+            let want = format!("recovered={round}:pong:{round}:{want_mask}");
+            assert!(out.contains(&want), "round {round}: {out:?}");
+            victim.move_kvm_smp().unwrap();
+        }
+
+        victim.run("shutdown").await.unwrap();
+        drop(victim);
+        assert!(persistent_handle.dropped());
+        println!(
+            "LITMUS6_SUMMARY vcpus={vcpus} scratch_mb={scratch_mb} rounds={rounds} mask={want_mask} ap_hostfs=ok:{ap_ok}/eio:{ap_eio}"
+        );
+    }
+
+    /// Litmus #6, fast native smoke selector (6 rounds: 2 each across
+    /// simultaneous guest compute, IPI shootdown ISR, and AP `HostWrite` + BSP
+    /// `fs_stat`/`HostCall` storms).
+    #[tokio::test]
+    async fn smp_litmus_6_random_kill_and_paused_machine_recovery_smoke() {
+        run_native_litmus_6_random_kill_recovery(6, 0x6eed_cafe_d10a_0006).await;
+    }
+
+    /// Litmus #6, configurable rounds/seed (`HLUK_SMP_LITMUS6_ROUNDS`, default
+    /// 30; `HLUK_SMP_LITMUS6_SEED`).
+    #[tokio::test]
+    async fn smp_litmus_6_random_kill_and_paused_machine_recovery() {
+        let rounds: usize = std::env::var("HLUK_SMP_LITMUS6_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(30);
+        let seed: u64 = std::env::var("HLUK_SMP_LITMUS6_SEED")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0x6eed_cafe_d10a_0006);
+        assert!(rounds >= 3, "HLUK_SMP_LITMUS6_ROUNDS must be >= 3");
+        assert_ne!(seed, 0, "xorshift64 seed must be nonzero");
+        run_native_litmus_6_random_kill_recovery(rounds, seed).await;
+    }
+
+    /// Bounded 256 MiB Python rootfs multi-move + AP-safe host-call `kill()` recovery
+    /// check alongside the compact native Litmus #1 and #6 suites.
+    #[tokio::test]
+    async fn smp_python_256mb_stopped_move_and_kill_smoke() {
+        let rootfs = syscall_rootfs();
+        let vcpus = litmus_vcpus();
+        let workers = vcpus.max(2);
+        let mnt = tempfile::tempdir().unwrap();
+        std::fs::write(mnt.path().join("probe.txt"), b"probe\n").unwrap();
+
+        let builder = || {
+            syscall_python_builder(&rootfs, vcpus)
+                .mount(Mount::ro(mnt.path(), "/mnt/litmus6"))
+                .async_host_function("litmus_ping", |arg| async move {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                    let parsed: Vec<String> = serde_json::from_str(&arg).unwrap_or_default();
+                    let item = parsed.first().map_or(arg.as_str(), String::as_str);
+                    Ok(serde_json::to_string(&format!("pong:{item}")).unwrap())
+                })
+        };
+
+        let mut sb = builder().boot().unwrap();
+        let mut handle = sb.interrupt_handle();
+        sb.run("import mmap; buf = mmap.mmap(-1, 8192); buf[0:4] = b'PY00'")
+            .await
+            .unwrap();
+        for step in 1..=8usize {
+            sb.run(format!("buf[4:8] = b'{step:04}'")).await.unwrap();
+            let prev = handle.clone();
+            step_live_move(&mut sb, &mut handle, (step, 8), (4, 2), vcpus, builder);
+            if step % 4 == 0 {
+                assert!(prev.dropped());
+            }
+        }
+        sb.run("print('py-moves=' + bytes(buf[0:8]).decode()); buf.close()")
+            .await
+            .unwrap();
+        assert!(sb.drain_output().contains("py-moves=PY000008"));
+
+        // AP workers emit GIL-releasing `os.write(1, b'.')` + `hostfs` reads
+        // while BSP drives `os.stat` + `hyperlight.call` (`HostCall`).
+        let mut ckpt = builder().boot().unwrap();
+        ckpt.run("import hyperlight\nckpt_tag = 'py-recovered'")
+            .await
+            .unwrap();
+        let _ = ckpt.drain_output();
+        let fresh_paused = ckpt.pause_kvm_smp().unwrap();
+
+        let persistent_handle = sb.interrupt_handle();
+        sb = kill_running_call(
+            sb,
+            format!(
+                r#"
+import hyperlight, os, threading, time
+
+def ap_writer():
+    n = 0
+    while True:
+        os.stat('/mnt/litmus6/probe.txt')
+        if (n & 3) == 0:
+            with open('/mnt/litmus6/probe.txt', 'rb') as f:
+                assert f.read() == b'probe\n'
+        os.write(1, b'.')
+        n += 1
+        if (n & 31) == 0:
+            time.sleep(0.0001)
+
+ts = [threading.Thread(target=ap_writer, daemon=True) for _ in range({workers} - 1)]
+for t in ts:
+    t.start()
+while True:
+    os.stat('/mnt/litmus6/probe.txt')
+    hyperlight.call('litmus_ping', 'tick')
+"#
+            ),
+            Duration::from_millis(5),
+        );
+        sb.resume_paused_kvm_smp(fresh_paused).unwrap();
+        assert!(Arc::ptr_eq(&persistent_handle, &sb.interrupt_handle()));
+        sb.run("print(ckpt_tag, hyperlight.call('litmus_ping', 'ok'))")
+            .await
+            .unwrap();
+        let out = sb.drain_output();
+        assert!(out.contains("py-recovered pong:ok"), "{out:?}");
+    }
+}
