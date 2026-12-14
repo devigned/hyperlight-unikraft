@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use futures::channel::oneshot;
 use futures::future::{BoxFuture, FutureExt, Shared};
-use hyperlight_host::func::{ParameterTuple, ParameterValue};
+use hyperlight_host::func::{ValueTuple, Values};
 
 use crate::{Console, Stream, async_calls, profile::Profile};
 
@@ -200,7 +200,7 @@ pub(crate) fn is_terminal(console: &Console, stream: i32) -> i32 {
 }
 
 impl Request {
-    pub(crate) fn decode(name: &str, params: Vec<ParameterValue>) -> anyhow::Result<Self> {
+    pub(crate) fn decode(name: &str, params: Values) -> anyhow::Result<Self> {
         match name {
             "ConsoleIsTerminal" => {
                 let (stream,) = <(i32,)>::from_value(params)?;

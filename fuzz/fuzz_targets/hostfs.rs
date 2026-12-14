@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnValue};
+use hyperlight_common::flatbuffer_wrappers::function_types::Value;
 use hyperlight_unikraft::fuzzing::{FS_CHUNK, HostCalls};
 use hyperlight_unikraft::{
     DirEntry, FileStat, FsBackend, FsFuture, Mount, S_IFDIR, S_IFMT, S_IFREG,
@@ -58,11 +58,11 @@ fn warm_up() {
     let dir = tempfile::tempdir().unwrap();
     let calls = HostCalls::new(&[Mount::rw(dir.path(), "/mnt")], None, None).unwrap();
     let args = vec![
-        ParameterValue::Int(0),
-        ParameterValue::String(String::new()),
-        ParameterValue::Int(0o700),
+        Value::Int(0),
+        Value::String(String::new()),
+        Value::Int(0o700),
     ];
-    assert_eq!(int("fs_chmod", call(&calls, "fs_chmod", args)), 0);
+    assert_eq!(int("fs_chmod", call(&calls, "fs_chmod", &args)), 0);
 }
 
 #[derive(Arbitrary, Debug)]
@@ -476,7 +476,7 @@ fn make(calls: &HostCalls, op: Op, secret: &[u8]) {
         },
         op => {
             let (name, args) = args(&op);
-            let reply = call(calls, name, args.clone());
+            let reply = call(calls, name, &args);
             (name.to_string(), args, reply)
         }
     };
@@ -484,67 +484,56 @@ fn make(calls: &HostCalls, op: Op, secret: &[u8]) {
 }
 
 /// The host function `op` calls, and its arguments.
-fn args(op: &Op) -> (&'static str, Vec<ParameterValue>) {
-    let p = |path: &GuestPath| ParameterValue::String(path.text());
+fn args(op: &Op) -> (&'static str, Vec<Value>) {
+    let p = |path: &GuestPath| Value::String(path.text());
     match op {
         Op::Stat(m, path) => ("fs_stat", vec![idx(*m), p(path)]),
         Op::Read(m, path, offset, len) => (
             "fs_read_bytes",
-            vec![
-                idx(*m),
-                p(path),
-                ParameterValue::ULong(*offset),
-                ParameterValue::ULong(*len),
-            ],
+            vec![idx(*m), p(path), Value::ULong(*offset), Value::ULong(*len)],
         ),
         Op::Write(m, path, offset, append, data) => (
             "fs_write_bytes",
             vec![
                 idx(*m),
                 p(path),
-                ParameterValue::ULong(*offset),
-                ParameterValue::Int(*append),
-                ParameterValue::VecBytes(data.clone()),
+                Value::ULong(*offset),
+                Value::Int(*append),
+                Value::VecBytes(data.clone()),
             ],
         ),
         Op::Mkdir(m, path) => ("fs_mkdir", vec![idx(*m), p(path)]),
         Op::Unlink(m, path) => ("fs_unlink", vec![idx(*m), p(path)]),
-        Op::Truncate(m, path, len) => (
-            "fs_truncate",
-            vec![idx(*m), p(path), ParameterValue::ULong(*len)],
-        ),
+        Op::Truncate(m, path, len) => ("fs_truncate", vec![idx(*m), p(path), Value::ULong(*len)]),
         Op::List(m, path) => ("fs_list", vec![idx(*m), p(path)]),
         Op::Rename(m, from, to) => ("fs_rename", vec![idx(*m), p(from), p(to)]),
         Op::Symlink(m, link, target) => ("fs_symlink", vec![idx(*m), p(link), p(target)]),
         Op::Readlink(m, path) => ("fs_readlink", vec![idx(*m), p(path)]),
         Op::Link(m, src, dst) => ("fs_link", vec![idx(*m), p(src), p(dst)]),
-        Op::Chmod(m, path, mode) => (
-            "fs_chmod",
-            vec![idx(*m), p(path), ParameterValue::Int(*mode)],
-        ),
+        Op::Chmod(m, path, mode) => ("fs_chmod", vec![idx(*m), p(path), Value::Int(*mode)]),
         Op::SetTimes(m, path, which, a_secs, a_nanos, m_secs, m_nanos) => (
             "fs_set_times",
             vec![
                 idx(*m),
                 p(path),
-                ParameterValue::Int(*which),
-                ParameterValue::Long(*a_secs),
-                ParameterValue::Int(*a_nanos),
-                ParameterValue::Long(*m_secs),
-                ParameterValue::Int(*m_nanos),
+                Value::Int(*which),
+                Value::Long(*a_secs),
+                Value::Int(*a_nanos),
+                Value::Long(*m_secs),
+                Value::Int(*m_nanos),
             ],
         ),
         Op::Raw(_) => unreachable!("a raw call names its own function"),
     }
 }
 
-fn idx(m: MountIdx) -> ParameterValue {
-    ParameterValue::Int(m.index())
+fn idx(m: MountIdx) -> Value {
+    Value::Int(m.index())
 }
 
 /// Check host function `name`'s reply to `args`, alike for a call the run
 /// made and one the input did.
-fn check_reply(name: &str, args: &[ParameterValue], reply: ReturnValue, secret: &[u8]) {
+fn check_reply(name: &str, args: &[Value], reply: Value, secret: &[u8]) {
     match name {
         "fs_stat" => {
             let reply = bytes(name, reply);
@@ -577,7 +566,7 @@ fn check_reply(name: &str, args: &[ParameterValue], reply: ReturnValue, secret: 
             }
             // What it asked for, at least a byte and at most a chunk
             let read_max = match args {
-                [_, _, _, ParameterValue::ULong(len)] => (*len).clamp(1, FS_CHUNK as u64) as usize,
+                [_, _, _, Value::ULong(len)] => (*len).clamp(1, FS_CHUNK as u64) as usize,
                 _ => unreachable!("{name}: called with {args:?}"),
             };
             let data = &reply[4..];
@@ -635,12 +624,12 @@ fn check_reply(name: &str, args: &[ParameterValue], reply: ReturnValue, secret: 
         }
         _ => {
             let status = match reply {
-                ReturnValue::VecBytes(reply) => reply_status(name, &reply),
+                Value::VecBytes(reply) => reply_status(name, &reply),
                 reply => int(name, reply),
             };
             // Every fs_* function takes the mount's index first
-            let refused = writes(name)
-                && matches!(args.first(), Some(&ParameterValue::Int(m)) if readonly(m));
+            let refused =
+                writes(name) && matches!(args.first(), Some(&Value::Int(m)) if readonly(m));
             if refused {
                 assert_eq!(status, -EROFS, "{name}: a read-only mount took a write");
             } else {

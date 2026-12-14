@@ -1,16 +1,15 @@
 [submodule "kernel/unikraft"]
 	path = kernel/unikraft
-	url = https://github.com/unikraft/unikraft.git
-	branch = plat-hyperlight-v2
+	url = https://github.com/devigned/unikraft.git
+	branch = smp/kvm-stopped-machine-v2
 [submodule "kernel/app-elfloader"]
 	path = kernel/app-elfloader
-	# The fork, for five fixes: arm64 AT_HWCAP (upstream has it in another
-	# form, which needs a Unikraft change our plat-hyperlight-v2 kernel
-	# lacks), AT_RANDOM and AT_EXECFN on the program's stack, empty
-	# argument and environment strings, and freeing the ELF program record
-	# after exec, until they are upstream.
-	url = https://github.com/danbugs/app-elfloader.git
-	branch = plat-hyperlight-v2
+	# The fork, for arm64 AT_HWCAP, AT_RANDOM and AT_EXECFN on the program's
+	# stack, empty argument and environment strings, freeing the ELF program
+	# record after exec, PF_X segment execute flags, and single-VAS PROT_NONE
+	# PIE reservation under concurrent SMP execve.
+	url = https://github.com/devigned/app-elfloader.git
+	branch = smp/pie-reservation
 [submodule "kernel/libs/libelf"]
 	path = kernel/libs/libelf
 	url = https://github.com/unikraft/lib-libelf.git

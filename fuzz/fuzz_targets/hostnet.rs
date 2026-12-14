@@ -27,7 +27,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream, U
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use hyperlight_common::flatbuffer_wrappers::function_types::{ParameterValue, ReturnValue};
+use hyperlight_common::flatbuffer_wrappers::function_types::Value;
 use hyperlight_unikraft::fuzzing::HostCalls;
 use hyperlight_unikraft::{AllowList, NetworkPolicy};
 use hyperlight_unikraft_fuzz::{
@@ -200,11 +200,11 @@ struct Addr {
 }
 
 impl Addr {
-    fn args(&self) -> [ParameterValue; 3] {
+    fn args(&self) -> [Value; 3] {
         [
-            ParameterValue::Int(self.family.get()),
-            ParameterValue::String(self.ip.text()),
-            ParameterValue::Int(self.port.get()),
+            Value::Int(self.family.get()),
+            Value::String(self.ip.text()),
+            Value::Int(self.port.get()),
         ]
     }
 }
@@ -415,22 +415,22 @@ fn step(calls: &HostCalls, guest: &mut Guest, op: Op) {
         }
         op => {
             let (name, args) = args(guest, op);
-            let reply = call(calls, name, args.clone());
+            let reply = call(calls, name, &args);
             check_reply(calls, guest, name, &args, reply);
         }
     }
 }
 
 /// The host function `op` calls, and its arguments.
-fn args(guest: &Guest, op: Op) -> (&'static str, Vec<ParameterValue>) {
-    let fd = |f: Fd| ParameterValue::Int(guest.fd(f));
+fn args(guest: &Guest, op: Op) -> (&'static str, Vec<Value>) {
+    let fd = |f: Fd| Value::Int(guest.fd(f));
     match op {
         Op::Socket(family, ty, proto) => (
             "net_socket",
             vec![
-                ParameterValue::Int(family.get()),
-                ParameterValue::Int(ty.get()),
-                ParameterValue::Int(proto.get()),
+                Value::Int(family.get()),
+                Value::Int(ty.get()),
+                Value::Int(proto.get()),
             ],
         ),
         Op::Bind(f, addr) => {
@@ -438,21 +438,21 @@ fn args(guest: &Guest, op: Op) -> (&'static str, Vec<ParameterValue>) {
             args.extend(addr.args());
             ("net_bind", args)
         }
-        Op::Listen(f, backlog) => ("net_listen", vec![fd(f), ParameterValue::Int(backlog)]),
+        Op::Listen(f, backlog) => ("net_listen", vec![fd(f), Value::Int(backlog)]),
         Op::Accept(f) => ("net_accept", vec![fd(f)]),
         Op::Connect(f, addr) => {
             let mut args = vec![fd(f)];
             args.extend(addr.args());
             ("net_connect", args)
         }
-        Op::Send(f, data) => ("net_send", vec![fd(f), ParameterValue::VecBytes(data)]),
+        Op::Send(f, data) => ("net_send", vec![fd(f), Value::VecBytes(data)]),
         Op::SendTo(f, data, addr) => {
-            let mut args = vec![fd(f), ParameterValue::VecBytes(data)];
+            let mut args = vec![fd(f), Value::VecBytes(data)];
             args.extend(addr.args());
             ("net_sendto", args)
         }
-        Op::RecvFrom(f, len) => ("net_recvfrom", vec![fd(f), ParameterValue::Int(len)]),
-        Op::Shutdown(f, how) => ("net_shutdown", vec![fd(f), ParameterValue::Int(how)]),
+        Op::RecvFrom(f, len) => ("net_recvfrom", vec![fd(f), Value::Int(len)]),
+        Op::Shutdown(f, how) => ("net_shutdown", vec![fd(f), Value::Int(how)]),
         Op::Close(f) => ("net_close", vec![fd(f)]),
         Op::Disconnect(f) => ("net_disconnect", vec![fd(f)]),
         Op::GetPeerName(f) => ("net_getpeername", vec![fd(f)]),
@@ -461,7 +461,7 @@ fn args(guest: &Guest, op: Op) -> (&'static str, Vec<ParameterValue>) {
             let (level, name) = opt.get();
             (
                 "net_getsockopt",
-                vec![fd(f), ParameterValue::Int(level), ParameterValue::Int(name)],
+                vec![fd(f), Value::Int(level), Value::Int(name)],
             )
         }
         Op::SetSockOpt(f, opt, value) => {
@@ -470,9 +470,9 @@ fn args(guest: &Guest, op: Op) -> (&'static str, Vec<ParameterValue>) {
                 "net_setsockopt",
                 vec![
                     fd(f),
-                    ParameterValue::Int(level),
-                    ParameterValue::Int(name),
-                    ParameterValue::Int(value),
+                    Value::Int(level),
+                    Value::Int(name),
+                    Value::Int(value),
                 ],
             )
         }
@@ -486,10 +486,7 @@ fn args(guest: &Guest, op: Op) -> (&'static str, Vec<ParameterValue>) {
             packed.extend(&extra);
             (
                 "net_poll",
-                vec![
-                    ParameterValue::VecBytes(packed),
-                    ParameterValue::Int(timeout),
-                ],
+                vec![Value::VecBytes(packed), Value::Int(timeout)],
             )
         }
         Op::Wait
@@ -506,14 +503,8 @@ fn args(guest: &Guest, op: Op) -> (&'static str, Vec<ParameterValue>) {
 /// Check host function `name`'s reply to `args`, alike for a call the run
 /// made and one the input did, and note the sockets it gave the guest or
 /// took.
-fn check_reply(
-    calls: &HostCalls,
-    guest: &mut Guest,
-    name: &str,
-    args: &[ParameterValue],
-    reply: ReturnValue,
-) {
-    use ParameterValue::{Int, VecBytes};
+fn check_reply(calls: &HostCalls, guest: &mut Guest, name: &str, args: &[Value], reply: Value) {
+    use Value::{Int, VecBytes};
     match (name, args) {
         ("net_socket", _) => {
             let new = int(name, reply);
@@ -570,7 +561,7 @@ fn check_reply(
         ("net_getpeername" | "net_getsockname", _) => name_reply(name, bytes(name, reply)),
         // A value, which may be negative, or -errno: only the shape.
         ("net_getsockopt", _) => match reply {
-            ReturnValue::Int(_) => {}
+            Value::Int(_) => {}
             other => panic!("{name}: returned {other:?}, not an i32"),
         },
         ("net_poll", [VecBytes(packed), Int(timeout)]) => {
@@ -598,7 +589,7 @@ fn check_reply(
         // mount answer every call with an errno
         _ => {
             match reply {
-                ReturnValue::VecBytes(reply) => reply_status(name, &reply),
+                Value::VecBytes(reply) => reply_status(name, &reply),
                 reply => int(name, reply),
             };
         }
@@ -608,13 +599,9 @@ fn check_reply(
 /// The type of the guest's socket `fd` (`SOCK_STREAM` or `SOCK_DGRAM`), as
 /// `SO_TYPE` says, or `None` if the guest holds no such socket.
 fn sock_type(calls: &HostCalls, fd: i32) -> Option<i32> {
-    let args = vec![
-        ParameterValue::Int(fd),
-        ParameterValue::Int(SOL_SOCKET),
-        ParameterValue::Int(SO_TYPE),
-    ];
+    let args = vec![Value::Int(fd), Value::Int(SOL_SOCKET), Value::Int(SO_TYPE)];
     match calls.call("net_getsockopt", args) {
-        Ok(ReturnValue::Int(ty)) if ty >= 0 => Some(ty),
+        Ok(Value::Int(ty)) if ty >= 0 => Some(ty),
         _ => None,
     }
 }
@@ -670,8 +657,8 @@ fn reachable(calls: &HostCalls, fd: i32, ty: i32) -> Option<SocketAddr> {
     if sock_type(calls, fd) != Some(ty) {
         return None;
     }
-    let reply = match calls.call("net_getsockname", vec![ParameterValue::Int(fd)]) {
-        Ok(ReturnValue::VecBytes(reply)) => reply,
+    let reply = match calls.call("net_getsockname", vec![Value::Int(fd)]) {
+        Ok(Value::VecBytes(reply)) => reply,
         _ => return None,
     };
     if reply.len() < 11 || reply[..4] != [0; 4] {

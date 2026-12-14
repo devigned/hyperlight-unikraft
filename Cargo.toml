@@ -42,7 +42,7 @@ fuzzing = []
 
 [dependencies]
 anyhow = "1"
-hyperlight-common = "0.20"
+hyperlight-common = { git = "https://github.com/devigned/hyperlight.git", rev = "9ad5a64a4a6f5598a040c144a29f2743c48f21c9" }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
@@ -94,13 +94,13 @@ sha2 = { version = "0.11", optional = true }
 #   Windows — WHP, compiled in unconditionally for the target (no feature).
 #   macOS   — Hypervisor.framework via the default `hvf` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
-hyperlight-host = { version = "0.20", default-features = false, features = ["kvm", "build-metadata"] }
+hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "9ad5a64a4a6f5598a040c144a29f2743c48f21c9", default-features = false, features = ["kvm", "build-metadata"] }
 rustix = { version = "1", features = ["time"] }
 
 # Non-Linux keeps hyperlight's defaults: HVF (macOS) is on, WHP (Windows) is
 # unconditional, and the Linux-only kvm/mshv3 features are inert here.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-hyperlight-host = "0.20"
+hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "9ad5a64a4a6f5598a040c144a29f2743c48f21c9" }
 
 [target.'cfg(windows)'.dependencies]
 # Private working set for the bench RSS line (already in the tree via clap).
