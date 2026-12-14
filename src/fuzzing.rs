@@ -98,7 +98,8 @@ impl HostCalls {
                 .map_err(crate::Error::Wait)?,
         };
         let profile = profile::Profile::new();
-        hostfs::register(&mut calls, mounts, &profile, &inbox)?;
+        let hostfs = Arc::new(hostfs::HostFs::new());
+        hostfs::register(&hostfs, &mut calls, mounts, &profile, &inbox)?;
         hostnet::register(&mut calls, &net, &profile, &inbox)?;
         Ok(calls)
     }
