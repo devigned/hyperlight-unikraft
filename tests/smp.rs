@@ -207,9 +207,12 @@ async fn boot_initrd(path: &std::path::Path, len: u64) {
     assert_eq!(code, 0);
 }
 
-/// Fresh SMP boot with an initrd across both fixed windows' bounds.
+/// Fresh SMP boot with an initrd across both fixed windows' bounds, including
+/// zero-copy `SealedKvmSmpInitrd` reuse across low and high windows.
 #[tokio::test]
 async fn smp_fresh_boot_maps_small_and_large_initrds() {
+    let kernel = std::env::var_os("HLUK_SMP_INITRD_KERNEL")
+        .expect("HLUK_SMP_INITRD_KERNEL must name the paired initrd-reading kernel");
     for len in [248u64, 17_547_264, 17_547_265, 42_512_384, 71_413_760] {
         let path =
             std::env::temp_dir().join(format!("hluk-tiny-{}-{len}.cpio", std::process::id()));
@@ -217,6 +220,26 @@ async fn smp_fresh_boot_maps_small_and_large_initrds() {
         bytes.resize(len as usize, 0);
         std::fs::write(&path, bytes).unwrap();
         boot_initrd(&path, len).await;
+        if matches!(len, 248 | 17_547_265) {
+            let sealed = hyperlight_unikraft::SealedKvmSmpInitrd::from_file(&path).unwrap();
+            let base = if len <= 17_547_264 {
+                0xfef00000u64
+            } else {
+                1 << 32
+            };
+            for _ in 0..2 {
+                let mut sb = SandboxBuilder::from_kernel(&kernel)
+                    .sealed_smp_initrd(sealed.clone())
+                    .scratch_mb(64)
+                    .vcpus(2)
+                    .boot()
+                    .unwrap();
+                let out = sb.drain_output();
+                let code = sb.join().await.unwrap();
+                assert!(out.contains(&format!("base={base:x} len={len}\n")), "{out}");
+                assert_eq!(code, 0);
+            }
+        }
         let _ = std::fs::remove_file(&path);
     }
 }

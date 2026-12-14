@@ -8,15 +8,16 @@ field configure multi-vCPU execution on Linux x86-64 KVM (`2..=8` vCPUs; default
 ## Cargo Features and Guest Selection
 
 - `smp`: enables multi-vCPU boot (`SandboxBuilder::vcpus`,
-  `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::smp_timeout`), the two
-  fixed read-only initrd windows, concurrent `fs_*` and `net_*` host-function
-  registration, and 1-to-1 stopped-machine live move (`PausedMachine`).
-  Requires no external build-time inputs.
+  `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::sealed_smp_initrd`,
+  `SandboxBuilder::smp_timeout`), the two fixed read-only initrd windows,
+  concurrent `fs_*` and `net_*` host-function registration, and 1-to-1
+  stopped-machine live move (`PausedMachine`).  Requires no external build-time
+  inputs.
 - `smp-embedded-guest` (implies `smp`): embeds one verified CPL0 SMP guest ELF
   at build time from the local path in `HLUK_SMP_CPL0_ELF`, checked in
   `build.rs` against `SMP_CPL0_ELF_SHA256`
-  (`687bc9ea142fb1f549216711969c002846a7e5524a3a48b1a5289977b68b4875`) and
-  `SMP_CPL0_ELF_SIZE` (`978,504` bytes).
+  (`75265cb1bf97fe1ff7ecab6f3e5520b5db0d8eb51ccc33ba910569a72493d0fd`) and
+  `SMP_CPL0_ELF_SIZE` (`986,696` bytes).
 
 ```sh
 HLUK_SMP_CPL0_ELF=/path/to/elfloader_hyperlight-x86_64 \
@@ -41,13 +42,21 @@ Two guest boot modes exist at `2..=8` vCPUs:
 - **Scratch sizing:** Each vCPU owns a dedicated guest-to-host virtqueue pool in
   scratch memory (`vcpus * G2H_POOL_PAGES * PAGE_SIZE`); scratch sizes too small
   for those pools fail validation before boot.
-- **Read-only initrd windows:** On fresh SMP boot, `.initrd(path)` reads a
-  regular, non-empty CPIO archive whole (up to `71,413,760` bytes, `0x441B000`)
-  and maps it read-only into one of two fixed guest physical windows:
+- **Read-only initrd windows and `SealedKvmSmpInitrd`:** On SMP boot or
+  `restore_paused_kvm_smp`, `.initrd(path)` stream-seals a regular, non-empty
+  CPIO archive (up to `71,413,760` bytes, `0x441B000`) into an immutable
+  `memfd` (`SealedKvmSmpInitrd::from_file`) without buffering the whole archive
+  on the host heap, and maps it read-only into one of two fixed guest physical
+  windows:
   - `1..=17,547,264` bytes (`0x10BC000`) -> `0xFEF0_0000`
   - `17,547,265..=71,413,760` bytes -> `0x1_0000_0000`
-  Empty, non-regular, or oversize inputs fail with `Error::Vcpus` and are never
-  truncated.
+  Embedders booting or restoring multiple sandboxes from one archive can seal it
+  once (`SealedKvmSmpInitrd::from_file` or `SealedKvmSmpInitrd::new`) and pass
+  `SandboxBuilder::sealed_smp_initrd(sealed.clone())` (supplying
+  `.entry(...)`/`driver_entry` and `.scratch_mb(...)`/`default_scratch_mb` for
+  runtime rootfses).  Empty, non-regular, oversize, concurrently mutated,
+  `vcpus == 1`, snapshot, or `.initrd(...)` + `.sealed_smp_initrd(...)` inputs
+  fail with `Error::Vcpus` and are never truncated.
 - **Single-VAS PIE reservation and cross-owner VMA fence:** Unikraft's
   multi-process mode (`CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS=y`) shares one
   `uk_vas` (`CR3`) across processes while tagging each process's user VMAs with
@@ -66,9 +75,12 @@ Two guest boot modes exist at `2..=8` vCPUs:
   runs inline on the caller thread while APs `1..vcpus` run on a persistent
   worker pool.  Untimed-parked APs with empty run queues and no pending wake
   remain dormant across host `Step` epochs with zero OS thread switches or
-  `KVM_RUN` ioctls; multi-target TLB shootdowns issue a single multicast
-  `SendIpi` exit via `VcpuIpiControl.send_mask`, and duplicate parked-AP wakes
-  coalesce under a per-target token bucket.
+  `KVM_RUN` ioctls; Unikraft places new unpinned threads on the least-loaded
+  vCPU and steals runnable off-stack unpinned work across idle peers while
+  pinning BSP-only transport paths (`UK_THREADF_PINNED`); multi-target TLB
+  shootdowns issue a single multicast `SendIpi` exit via
+  `VcpuIpiControl.send_mask`, and duplicate parked-AP wakes coalesce under a
+  per-target token bucket.
 - **`AppSandbox::kvm_smp_exit_stats`:** Under `smp` on Linux x86-64,
   `AppSandbox::kvm_smp_exit_stats(&self) -> Result<KvmSmpExitStats>` returns
   cumulative host-call, per-port `KVM_RUN` exit (`VirtqNotify`, `Halt`,
