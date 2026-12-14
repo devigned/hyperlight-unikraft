@@ -30,7 +30,7 @@ fixtures require all eight VFS/devfs/hostfs Kconfig symbols enabled together:
 `CONFIG_LIBDEVFS`, `CONFIG_LIBDEVFS_AUTOMOUNT`, `CONFIG_LIBHOSTFS`, and
 `CONFIG_LIBUKRANDOM`.
 
-## `hl_litmusdriver.rs` (`7e4d9e860d9e50958d0c0984e2a76f2284f42befd4efd836b64582ae3ecd3600`)
+## `hl_litmusdriver.rs` (`dfdc52a1e5e570cbae7ca0ca99f6a67a956fe134c7269244f8863a4b9bd4104a`)
 
 `#![no_std]` static-PIE Linux x86-64 `/dev/hlcall` guest driver compiled
 offline by `tests/smp.rs` via `rustc` and packed into an in-memory `newc` CPIO

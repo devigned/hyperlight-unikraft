@@ -8,15 +8,16 @@ field configure multi-vCPU execution on Linux x86-64 KVM (`2..=8` vCPUs; default
 ## Cargo Features and Guest Selection
 
 - `smp`: enables multi-vCPU boot (`SandboxBuilder::vcpus`,
-  `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::smp_timeout`), the two
-  fixed read-only initrd windows, concurrent `fs_*` and `net_*` host-function
-  registration, and 1-to-1 stopped-machine live move (`PausedMachine`).
-  Requires no external build-time inputs.
+  `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::sealed_smp_initrd`,
+  `SandboxBuilder::smp_timeout`), the two fixed read-only initrd windows,
+  concurrent `fs_*` and `net_*` host-function registration, and 1-to-1
+  stopped-machine live move (`PausedMachine`).  Requires no external build-time
+  inputs.
 - `smp-embedded-guest` (implies `smp`): embeds one verified CPL0 SMP guest ELF
   at build time from the local path in `HLUK_SMP_CPL0_ELF`, checked in
   `build.rs` against `SMP_CPL0_ELF_SHA256`
-  (`0cbc10435f5d85a3a5f9000ca630882724b395e966871ae3ca431ad8a2779f93`) and
-  `SMP_CPL0_ELF_SIZE` (`995,032` bytes).
+  (`518c910435c87d06581287f4de34cd009752a69cee78cf2b04750aef51ba8fe8`) and
+  `SMP_CPL0_ELF_SIZE` (`1,003,224` bytes).
 
 ```sh
 HLUK_SMP_CPL0_ELF=/path/to/elfloader_hyperlight-x86_64 \
@@ -41,14 +42,21 @@ Two guest boot modes exist at `2..=8` vCPUs:
 - **Scratch sizing:** Each vCPU owns a dedicated guest-to-host virtqueue pool in
   scratch memory (`vcpus * G2H_POOL_PAGES * PAGE_SIZE`); scratch sizes too small
   for those pools fail validation before boot.
-- **Read-only initrd windows:** On fresh SMP boot, `.initrd(path)` reads a
-  regular, non-empty CPIO archive whole (up to `268,435,456` bytes,
-  `0x1000_0000`, `256 MiB`) and maps it read-only into one of two fixed guest
-  physical windows:
+- **Read-only initrd windows and `SealedKvmSmpInitrd`:** On SMP boot or
+  `restore_paused_kvm_smp`, `.initrd(path)` stream-seals a regular, non-empty
+  CPIO archive (up to `268,435,456` bytes, `0x1000_0000`, `256 MiB`) into an
+  immutable `memfd` (`SealedKvmSmpInitrd::from_file`) without buffering the
+  whole archive on the host heap, and maps it read-only into one of two fixed
+  guest physical windows:
   - `1..=17,547,264` bytes (`0x10BC000`) -> `0xFEF0_0000`
   - `17,547,265..=268,435,456` bytes (`0x1000_0000`) -> `0x1_0000_0000`
-  Empty, non-regular, or oversize inputs fail with `Error::Vcpus` and are never
-  truncated.
+  Embedders booting or restoring multiple sandboxes from one archive can seal it
+  once (`SealedKvmSmpInitrd::from_file` or `SealedKvmSmpInitrd::new`) and pass
+  `SandboxBuilder::sealed_smp_initrd(sealed.clone())` (supplying
+  `.entry(...)`/`driver_entry` and `.scratch_mb(...)`/`default_scratch_mb` for
+  runtime rootfses).  Empty, non-regular, oversize, concurrently mutated,
+  `vcpus == 1`, snapshot, or `.initrd(...)` + `.sealed_smp_initrd(...)` inputs
+  fail with `Error::Vcpus` and are never truncated.
 - **Single-VAS PIE reservation and cross-owner VMA fence:** Unikraft's
   multi-process mode (`CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS=y`) shares one
   `uk_vas` (`CR3`) across processes while tagging each process's user VMAs with
@@ -61,8 +69,24 @@ Two guest boot modes exist at `2..=8` vCPUs:
   `mremap` grow) any user `munmap`, anonymous or file-backed `MAP_FIXED`,
   `mprotect`, `mremap` shrink, or `madvise` overlapping another process's VMA.
 
-## Concurrent Host I/O and Readiness Serialization
+## Concurrent Host I/O, Epoch Scheduling, and Exit Telemetry
 
+- **Inline BSP, dormant APs, and IPI coalescing:** On Linux x86-64 KVM, BSP 0
+  runs inline on the caller thread while APs `1..vcpus` run on a persistent
+  worker pool.  Untimed-parked APs with empty run queues and no pending wake
+  remain dormant across host `Step` epochs with zero OS thread switches or
+  `KVM_RUN` ioctls; Unikraft places new unpinned threads on the least-loaded
+  vCPU and steals runnable off-stack unpinned work across idle peers while
+  pinning BSP-only transport paths (`UK_THREADF_PINNED`); multi-target TLB
+  shootdowns issue a single multicast `SendIpi` exit via
+  `VcpuIpiControl.send_mask`, and duplicate parked-AP wakes coalesce under a
+  per-target token bucket.
+- **`AppSandbox::kvm_smp_exit_stats`:** Under `smp` on Linux x86-64,
+  `AppSandbox::kvm_smp_exit_stats(&self) -> Result<KvmSmpExitStats>` returns
+  cumulative host-call, per-port `KVM_RUN` exit (`VirtqNotify`, `Halt`,
+  `StartVcpu`, `SendIpi`, `ParkVcpu`, signal `EINTR`, scalar-`OUT` retirement),
+  `KVM_SIGNAL_MSI`, coalesced-IPI, and dormant-AP epoch counters (`Sub` yields
+  interval deltas alongside `KVM_GET_STATS_FD` hardware exit counts).
 - **`hostnet`:** `SocketTable` uses an `RwLock` over the descriptor map and a
   per-socket `Mutex<Socket>`, so operations on distinct sockets proceed
   concurrently across vCPUs.  `net_poll` probes duplicate descriptors outside
