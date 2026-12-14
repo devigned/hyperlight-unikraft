@@ -120,6 +120,12 @@ struct SaveArgs {
     #[arg(long, value_name = "MIB|max")]
     scratch_mb: Option<cli::ScratchArg>,
 
+    /// Number of vCPUs (default 1). More than one needs a self-contained
+    /// SMP kernel (`--kernel`) on Linux x86-64 KVM, 8 at most, and no
+    /// snapshot; hluk never falls back to one vCPU.
+    #[arg(long, value_name = "N")]
+    cpus: Option<u32>,
+
     /// Directory to save the snapshot (OCI Image Layout).
     #[arg(short, long)]
     output: PathBuf,
@@ -532,13 +538,21 @@ fn base_builder(kernel: Option<PathBuf>, initrd: Option<PathBuf>) -> CliResult<S
 /// written and never drains it, so keeps none: a long-running guest would
 /// grow the capture without end.
 fn boot(builder: SandboxBuilder) -> hyperlight_unikraft::Result<AppSandbox> {
-    // Always given: a restored guest would otherwise keep the level of
-    // whoever saved its snapshot.
-    let level = GUEST_LOG_LEVEL
-        .get()
-        .copied()
-        .unwrap_or(tracing::level_filters::LevelFilter::ERROR);
-    builder.guest_log_level(level).output_limit(0).boot()
+    boot_cpus(builder, 1)
+}
+
+/// [`boot`] a guest of `cpus` vCPUs.  The default level is given to a
+/// one-vCPU guest only: a restored guest would otherwise keep the level of
+/// whoever saved its snapshot, but an SMP guest is booted fresh and its
+/// backend refuses any level.  A level asked for with `--log-level` is
+/// always passed on, so an SMP boot refuses it rather than ignoring it.
+fn boot_cpus(builder: SandboxBuilder, cpus: u32) -> hyperlight_unikraft::Result<AppSandbox> {
+    let builder = match (GUEST_LOG_LEVEL.get().copied(), cpus) {
+        (Some(level), _) => builder.guest_log_level(level),
+        (None, 1) => builder.guest_log_level(tracing::level_filters::LevelFilter::ERROR),
+        (None, _) => builder,
+    };
+    builder.output_limit(0).boot()
 }
 
 /// The guest log level the logging asks for (`--log-level`, or the
@@ -644,6 +658,11 @@ async fn run_workload(sandbox: &mut AppSandbox, exec: Exec) -> CliResult<()> {
 }
 
 async fn cmd_snapshot_save(args: SaveArgs) -> CliResult<()> {
+    if args.cpus.is_some_and(|n| n > 1) {
+        return Err(
+            "snapshots restore one vCPU: a multi-vCPU guest cannot be saved with this build".into(),
+        );
+    }
     let mounts = parse_mounts(&args.mounts)?;
     let (policy, listen) =
         parse_net_policy(args.net, &args.net_allow, &args.net_block, &args.ports)?;
