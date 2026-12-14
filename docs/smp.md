@@ -16,7 +16,7 @@ field configure multi-vCPU execution on Linux x86-64 KVM (`2..=8` vCPUs; default
 - `smp-embedded-guest` (implies `smp`): embeds one verified CPL0 SMP guest ELF
   at build time from the local path in `HLUK_SMP_CPL0_ELF`, checked in
   `build.rs` against `SMP_CPL0_ELF_SHA256`
-  (`518c910435c87d06581287f4de34cd009752a69cee78cf2b04750aef51ba8fe8`) and
+  (`5ae14490a5d0b29dc60f34fd72197abf2b06f749ae1273d407003084586bba26`) and
   `SMP_CPL0_ELF_SIZE` (`1,003,224` bytes).
 
 ```sh

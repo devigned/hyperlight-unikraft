@@ -6224,7 +6224,7 @@ mod tests {
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "518c910435c87d06581287f4de34cd009752a69cee78cf2b04750aef51ba8fe8"
+            "5ae14490a5d0b29dc60f34fd72197abf2b06f749ae1273d407003084586bba26"
         );
         assert_eq!(SMP_CPL0_ELF_SIZE, 1_003_224);
         let hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE

@@ -15,7 +15,7 @@ None is built or embedded by default Cargo builds.
   two read-only SMP initrd windows (`0xFEF00000` up to `17,547,264` bytes;
   `0x100000000` up to `268,435,456` bytes), zero page-tail padding, known entry
   bytes (`hello` or `etc/hosts`), and `TRAILER!!!`.
-- `combined.c` (`6c59b0a6cdb0ae073c8e2a97b6bcc6bd88340d19e660c7edbbccdf5bafa40838`):
+- `combined.c` (`a313c8f786edd572e707473d94de0ba481f06a06aec2a95d5002728287aedbf6`):
   Litmus #4 guest (`HLUK_SMP_COMBINED_KERNEL`, host half in
   `tests/smp_combined.rs`).  A BSP driver parks on an asynchronous
   `combined.hold` `HostCall` while three candidate workers on distinct APs
