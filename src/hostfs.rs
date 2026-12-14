@@ -49,6 +49,7 @@ use tracing::{debug, trace};
 
 use crate::{HOST_CALL_MAX, Mount, errno};
 
+#[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
 const MAX_OPEN_HANDLES: usize = 1024;
 
 #[derive(Default)]
@@ -82,6 +83,7 @@ enum OpenHandle {
     Dir(CapReadDir, CountGuard),
 }
 
+#[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
 struct HandleTable {
     entries: HashMap<i32, OpenHandle>,
     next_fd: i32,
@@ -128,6 +130,7 @@ impl HostFs {
                 .is_empty()
     }
 
+    #[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
     fn insert_handle(&self, handle: OpenHandle) -> Result<i32, i32> {
         let mut table = self.handles.lock().unwrap_or_else(|e| e.into_inner());
         if table.entries.len() >= MAX_OPEN_HANDLES {
@@ -143,7 +146,7 @@ impl HostFs {
     }
 
     /// Open and retain a guest file handle beneath mount `mount_idx`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
     pub(crate) fn open_file(
         &self,
         mount_idx: i32,
@@ -172,7 +175,7 @@ impl HostFs {
     }
 
     /// Open and retain a guest directory handle beneath mount `mount_idx`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
     pub(crate) fn open_dir(&self, mount_idx: i32, path: &str) -> Result<i32, i32> {
         let entries = self
             .mounts
@@ -189,7 +192,7 @@ impl HostFs {
     }
 
     /// Close a previously opened guest file or directory handle.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
     pub(crate) fn close(&self, fd: i32) -> Result<(), i32> {
         let removed = self
             .handles
@@ -213,6 +216,20 @@ impl HostFs {
             std::mem::take(&mut table.entries)
         };
         drop(dropped);
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn open_handle_count(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(all(test, not(loom)))]
+    pub(crate) fn test_in_flight_guard(&self) -> impl std::any::Any + use<> {
+        CountGuard::new(&self.accounting.in_flight)
     }
 }
 
@@ -812,6 +829,7 @@ impl FsBackend for AsyncDirBackend {
     }
 }
 
+#[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
 struct Backend {
     asynchronous: Arc<dyn FsBackend>,
     immediate: Arc<dyn FsBackend>,
@@ -1537,7 +1555,7 @@ fn neg_errno(e: io::Error) -> i32 {
     -code
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
 
