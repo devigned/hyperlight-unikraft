@@ -131,7 +131,7 @@
    },
    {
     "path": "Dockerfile",
-    "text": "# The guest rootfs for hello: the app, published self-contained and\n# trimmed for linux-musl by the .NET SDK, on the published dotnet-aot base\n# (exec driver, musl linker, glibc compat symlinks). `hluk build` builds it\n# for the host's CPU and exports it as .hluk/rootfs.cpio; `hluk run` boots it.\nFROM mcr.microsoft.com/dotnet/sdk:9.0-alpine@sha256:5c27d494a591387d9613551a2b4f8f54873cfb5469a4d667bfe092a845b0baf0 AS build\nWORKDIR /src\nCOPY Program.cs App.csproj ./\nRUN dotnet publish -c Release --os linux-musl --self-contained \\\n    -p:PublishTrimmed=true \\\n    -p:InvariantGlobalization=true \\\n    -o /out\n\nFROM ghcr.io/hyperlight-dev/hyperlight-unikraft/dotnet-aot:vX.Y.Z\nCOPY --from=build /out/ /app/\n# The C++ runtime the CoreCLR host needs.\nCOPY --from=build /usr/lib/libstdc++.so.6 /usr/lib/libstdc++.so.6\nCOPY --from=build /usr/lib/libgcc_s.so.1 /usr/lib/libgcc_s.so.1\n"
+    "text": "# The guest rootfs for hello: the app, published self-contained and\n# trimmed for linux-musl by the .NET SDK, on the published dotnet-aot base\n# (exec driver, musl linker, glibc compat symlinks). `hluk build` builds it\n# for the host's CPU and exports it as .hluk/rootfs.cpio; `hluk run` boots it.\nFROM mcr.microsoft.com/dotnet/sdk:9.0-alpine@sha256:7bfcc502abdb2483b9b8d0ada3ac2b77fb888aa1824ffe0bb2ad400bc6a9b339 AS build\nWORKDIR /src\nCOPY Program.cs App.csproj ./\nRUN dotnet publish -c Release --os linux-musl --self-contained \\\n    -p:PublishTrimmed=true \\\n    -p:InvariantGlobalization=true \\\n    -o /out\n\nFROM ghcr.io/hyperlight-dev/hyperlight-unikraft/dotnet-aot:vX.Y.Z\nCOPY --from=build /out/ /app/\n# The C++ runtime the CoreCLR host needs.\nCOPY --from=build /usr/lib/libstdc++.so.6 /usr/lib/libstdc++.so.6\nCOPY --from=build /usr/lib/libgcc_s.so.1 /usr/lib/libgcc_s.so.1\n"
    },
    {
     "path": "hluk.toml",
@@ -152,7 +152,7 @@
    },
    {
     "path": "Dockerfile",
-    "text": "# The guest rootfs for hello: the published node base plus the packages\n# package.json names. `hluk build` builds it and exports it as\n# .hluk/rootfs.cpio; `hluk run` boots it.\n#\n# The guest runs the script with cwd = /, so require() resolves from\n# /node_modules (Node's search walks up from the module's directory).\nFROM node:22-alpine@sha256:fe4f6d74e20370acb04ad889077d14d0f64a9c8ea6a42bc60cddf1e844699914 AS deps\nWORKDIR /nm\nCOPY package.json .\nRUN npm install --omit=dev --no-audit --no-fund\n\nFROM ghcr.io/hyperlight-dev/hyperlight-unikraft/node:vX.Y.Z\nCOPY --from=deps /nm/node_modules /node_modules\n"
+    "text": "# The guest rootfs for hello: the published node base plus the packages\n# package.json names. `hluk build` builds it and exports it as\n# .hluk/rootfs.cpio; `hluk run` boots it.\n#\n# The guest runs the script with cwd = /, so require() resolves from\n# /node_modules (Node's search walks up from the module's directory).\nFROM node:22-alpine@sha256:1314fb30ec37592d5845e5a160d522c0e680972aa534549940b8d73bde88481a AS deps\nWORKDIR /nm\nCOPY package.json .\nRUN npm install --omit=dev --no-audit --no-fund\n\nFROM ghcr.io/hyperlight-dev/hyperlight-unikraft/node:vX.Y.Z\nCOPY --from=deps /nm/node_modules /node_modules\n"
    },
    {
     "path": "package.json",
@@ -317,7 +317,7 @@
   "files": [
    {
     "path": "src/main.rs",
-    "text": "fn main() {\n    println!(\"Hello from hello!\");\n    println!(\n        \"Rust on {}/{}, inside a Hyperlight micro-VM\",\n        std::env::consts::OS,\n        std::env::consts::ARCH\n    );\n}\n"
+    "text": "// The guest is Linux on the host's CPU, so a build for any other OS (a\n// Windows .exe, a macOS binary) makes a program the guest cannot run.\n// Refuse it here, before it looks like a successful build.\n#[cfg(not(target_os = \"linux\"))]\ncompile_error!(\n    \"this program runs in a Linux guest, so it must be built for Linux: run `hluk build` on \\\n     Linux, or in WSL on Windows\"\n);\n\nfn main() {\n    println!(\"Hello from hello!\");\n    println!(\n        \"Rust on {}/{}, inside a Hyperlight micro-VM\",\n        std::env::consts::OS,\n        std::env::consts::ARCH\n    );\n}\n"
    },
    {
     "path": "hluk.toml",
