@@ -1122,10 +1122,25 @@ fn bench_parallel(args: BenchParallelArgs) -> CliResult<()> {
 
 fn main() {
     let result = (|| -> CliResult<()> {
+        let cli = Cli::parse();
+        #[cfg(all(
+            feature = "crashdump",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))]
+        if let Command::Run(ref run_args) = cli.command
+            && let Some(ref dir) = run_args.crashdump_dir
+        {
+            std::fs::create_dir_all(dir)
+                .map_err(|e| format!("cannot create crashdump directory {}: {e}", dir.display()))?;
+            // SAFETY: executed on the main thread before Tokio or any worker thread starts.
+            unsafe {
+                std::env::set_var("HYPERLIGHT_CORE_DUMP_DIR", dir);
+            }
+        }
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
-        runtime.block_on(cli_main())
+        runtime.block_on(cli_main(cli))
     })();
     let Err(e) = result else { return };
     // Workload failures have already cleared their kernel diagnostics.
@@ -1284,9 +1299,7 @@ pub(crate) mod kernel_tail {
     }
 }
 
-async fn cli_main() -> CliResult<()> {
-    let cli = Cli::parse();
-
+async fn cli_main(cli: Cli) -> CliResult<()> {
     // Not for the benchmarks, whose guests run side by side: one buffer
     // would mix their lines.
     if cli.log_level.is_none() && !matches!(cli.command, Command::Bench(_)) {

@@ -52,10 +52,17 @@ smp = []
 # `build.rs` (see `docs/smp.md`).  Off in default builds; `smp` alone requires
 # no external build input.
 smp-embedded-guest = ["smp"]
+# ELF64 `ET_CORE` guest crash dumps (`SandboxBuilder::guest_core_dump`,
+# `AppSandbox::generate_crashdump`, `AppSandbox::generate_crashdump_to_dir`,
+# and `hluk run --core-dump` / `--crashdump-dir`).
+crashdump = ["hyperlight-host/crashdump"]
+# Multi-thread all-stop GDB Remote Serial Protocol stub in debug builds
+# (`SandboxBuilder::guest_debug_port` and `hluk run --gdb`).
+gdb = ["hyperlight-host/gdb"]
 
 [dependencies]
 anyhow = "1"
-hyperlight-common = { git = "https://github.com/devigned/hyperlight.git", rev = "6da2704a6407c4c570dc841f6a86565428460711" }
+hyperlight-common = { git = "https://github.com/devigned/hyperlight.git", rev = "78beef9ea63000f0c25130c52161577ab73f8f20" }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
@@ -107,13 +114,13 @@ sha2 = { version = "0.11", optional = true }
 #   Windows — WHP, compiled in unconditionally for the target (no feature).
 #   macOS   — Hypervisor.framework via the default `hvf` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
-hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "6da2704a6407c4c570dc841f6a86565428460711", default-features = false, features = ["kvm", "build-metadata"] }
+hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "78beef9ea63000f0c25130c52161577ab73f8f20", default-features = false, features = ["kvm", "build-metadata"] }
 rustix = { version = "1", features = ["time"] }
 
 # Non-Linux keeps hyperlight's defaults: HVF (macOS) is on, WHP (Windows) is
 # unconditional, and the Linux-only kvm/mshv3 features are inert here.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "6da2704a6407c4c570dc841f6a86565428460711" }
+hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "78beef9ea63000f0c25130c52161577ab73f8f20" }
 
 [target.'cfg(windows)'.dependencies]
 # Private working set for the bench RSS line (already in the tree via clap).

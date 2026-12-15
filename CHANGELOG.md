@@ -28,6 +28,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - `StdinCanceller` (`AppSandbox::stdin_canceller`), ending in-progress Unix
   `ReadStdin` waits in 50 ms poll slices (and on `AppSandbox` drop) so host
   cancellation does not leave a vCPU blocked on standard input.
+- Opt-in `crashdump` and `gdb` Cargo features across single-vCPU and `2..=8`
+  vCPU sandboxes on Linux x86-64 KVM and macOS Apple Silicon HVF:
+  `SandboxBuilder::guest_core_dump`, `AppSandbox::generate_crashdump`,
+  `AppSandbox::generate_crashdump_to_dir`, and `hluk run --core-dump` /
+  `--crashdump-dir <DIR>` for multi-vCPU ELF64 `ET_CORE` dumps, plus
+  `SandboxBuilder::guest_debug_port` and `hluk run --gdb <PORT>` (in debug
+  builds) for multi-thread all-stop GDB Remote Serial Protocol debugging.
 
 ### Changed
 

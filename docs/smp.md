@@ -178,6 +178,29 @@ Requirements and boundaries:
   image into multiple instances requires CSPRNG reseeding via `hl_resume()`,
   which 1-to-1 `PausedMachine` intentionally omits.
 
+## ELF Crash Dumps (`crashdump`) and Multi-Thread GDB Stub (`gdb`)
+
+- **`crashdump` feature (`x86_64` and `aarch64`, 1-vCPU and `2..=8` vCPUs):**
+  `SandboxBuilder::guest_core_dump(enabled)` toggles automatic ELF64 `ET_CORE`
+  core dump generation (`hl_core_*.elf`) on unexpected guest faults, and
+  `AppSandbox::generate_crashdump()` / `AppSandbox::generate_crashdump_to_dir(dir)`
+  capture an explicit core dump containing one `NT_PRSTATUS` note and one
+  extended floating-point note (`NT_X86_XSTATE` on x86-64; `NT_PRFPREG` on
+  arm64) per initialized vCPU (`tid = 1..=N`), `NT_AUXV` (`AT_ENTRY`), and
+  page-aligned `PT_LOAD` segments walked from the guest Stage-1 page tables.  On
+  the CLI, `hluk run --core-dump` and `hluk run --crashdump-dir <DIR>` enable
+  automatic core dumps (`HYPERLIGHT_CORE_DUMP_DIR` also sets the output
+  directory).
+- **`gdb` feature (debug builds on `x86_64` and `aarch64`, 1-vCPU and `2..=8`
+  vCPUs):** `SandboxBuilder::guest_debug_port(port)` and `hluk run --gdb <PORT>`
+  bind Hyperlight's multi-thread all-stop GDB Remote Serial Protocol stub to
+  `localhost:PORT` on fresh-boot sandboxes (snapshot restore refuses
+  `guest_debug_port` with `Error::SnapshotSettings`).  Threads map to
+  initialized vCPUs (`tid = 1..=N`); software breakpoints (`INT3` on x86-64,
+  `BRK #0` with I-cache invalidation on arm64) privatize ELF segments per
+  sandbox so shared image templates stay unmodified, and `D` detaches cleanly
+  while restoring any planted software breakpoints.
+
 ## Verification and Test Suites
 
 ```sh
@@ -185,6 +208,11 @@ Requirements and boundaries:
 RUSTFLAGS='--cfg hluk_loom' cargo test --locked --lib
 cargo test --locked --features smp --lib
 cargo test --locked --test smp_combined
+
+# Live multi-vCPU ELF crashdump and GDB RSP suite (debug build):
+HLUK_SMP_CPL0_ELF=/path/to/elfloader \
+  cargo test --locked --features smp-embedded-guest,crashdump,gdb \
+    --test debug -- --test-threads=1
 
 # Live macOS Apple Silicon HVF SMP suites:
 HLUK_SMP_ARM64_ELF=/path/to/elfloader_hyperlight-arm64 \
