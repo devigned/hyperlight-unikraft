@@ -9,8 +9,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - Linux x86-64 KVM multi-vCPU execution (`2..=8` vCPUs) behind the `smp` and
   `smp-embedded-guest` features (`SandboxBuilder::vcpus`,
   `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::from_embedded_smp_cpl0`,
-  `SandboxBuilder::smp_timeout`, `hluk run --cpus`, `run.cpus` in `hluk.toml`,
-  and `hluk run --smp-cpl0`), with two fixed read-only CPIO initrd windows up to
+  `SandboxBuilder::sealed_smp_initrd` / `SealedKvmSmpInitrd`,
+  `SandboxBuilder::smp_timeout`, `AppSandbox::kvm_smp_exit_stats` /
+  `KvmSmpExitStats`, `hluk run --cpus`, `run.cpus` in `hluk.toml`, and
+  `hluk run --smp-cpl0`), with stream-sealed read-only CPIO initrd windows up to
   268,435,456 bytes (256 MiB), concurrent AP `fs_*` and `net_*` host calls, and
   explicit 1-to-N snapshot refusal (`Error::Vcpus`; see [`docs/smp.md`](docs/smp.md)).
 - Linear 1-to-1 stopped-machine live move (`PausedMachine`,

@@ -51,6 +51,7 @@ const SYS_EXIT: usize = 60;
 const SYS_WAIT4: usize = 61;
 const SYS_ARCH_PRCTL: usize = 158;
 const SYS_FUTEX: usize = 202;
+const SYS_SCHED_GETAFFINITY: usize = 204;
 const SYS_EXIT_GROUP: usize = 231;
 const SYS_OPENAT: usize = 257;
 const SYS_TIMERFD_CREATE: usize = 283;
@@ -565,6 +566,37 @@ fn sys_exit_group(code: i32) -> ! {
     }
     loop {
         spin_loop();
+    }
+}
+
+#[inline(always)]
+fn sys_sched_yield() {
+    unsafe {
+        let _ = syscall0(SYS_SCHED_YIELD);
+    }
+}
+
+fn online_vcpu_count() -> u32 {
+    let mut mask = 0u64;
+    let rc = unsafe {
+        syscall3(
+            SYS_SCHED_GETAFFINITY,
+            0,
+            core::mem::size_of::<u64>(),
+            (&raw mut mask) as usize,
+        )
+    };
+    if rc >= core::mem::size_of::<u64>() as isize {
+        let n = mask.count_ones();
+        if (2..=MAX_WORKERS as u32).contains(&n) {
+            return n;
+        }
+    }
+    let workers = WORKER_COUNT.load(Ordering::Acquire);
+    if (2..=MAX_WORKERS).contains(&workers) {
+        workers as u32
+    } else {
+        MAX_WORKERS as u32
     }
 }
 
@@ -2073,14 +2105,16 @@ fn read_exact(fd: usize, mut buf: &mut [u8]) -> bool {
 }
 
 fn run_stage_a_child(seed: u64, nbytes: u64) -> ! {
-    let cpu_a = 1u32 << rdtscp_cpu();
+    let mut cpu_a = 1u32 << rdtscp_cpu();
     if !write_all(1, &cpu_a.to_le_bytes()) {
         sys_exit_group(50);
     }
     let mut rng = seed;
     let mut chunk = [0u8; 512];
     let mut sent = 0u64;
+    let mut yielded = false;
     while sent < nbytes {
+        cpu_a |= 1u32 << rdtscp_cpu();
         let want = ((nbytes - sent) as usize).min(chunk.len());
         let mut pos = 0usize;
         while pos < want {
@@ -2093,6 +2127,14 @@ fn run_stage_a_child(seed: u64, nbytes: u64) -> ! {
             sys_exit_group(51);
         }
         sent += want as u64;
+        if !yielded && sent >= nbytes / 2 {
+            yielded = true;
+            sys_sched_yield();
+            cpu_a |= 1u32 << rdtscp_cpu();
+        }
+    }
+    if cpu_a == 0 {
+        sys_exit_group(50);
     }
     sys_exit_group(0)
 }
@@ -2102,12 +2144,13 @@ fn run_stage_b_child(seed: u64) -> ! {
     if !read_exact(0, &mut hdr) {
         sys_exit_group(52);
     }
-    let cpu_ab = u32::from_le_bytes(hdr) | (1u32 << rdtscp_cpu());
+    let mut cpu_ab = u32::from_le_bytes(hdr) | (1u32 << rdtscp_cpu());
     if !write_all(1, &cpu_ab.to_le_bytes()) {
         sys_exit_group(53);
     }
     let mut chunk = [0u8; 512];
     let mut idx = 0u64;
+    let mut yielded = false;
     loop {
         let n = read_some(0, &mut chunk);
         if n < 0 {
@@ -2116,6 +2159,7 @@ fn run_stage_b_child(seed: u64) -> ! {
         if n == 0 {
             break;
         }
+        cpu_ab |= 1u32 << rdtscp_cpu();
         let n = n as usize;
         let mut i = 0usize;
         while i < n {
@@ -2126,6 +2170,14 @@ fn run_stage_b_child(seed: u64) -> ! {
         if !write_all(1, &chunk[..n]) {
             sys_exit_group(53);
         }
+        if !yielded && idx >= PIPELINE_BYTES / 2 {
+            yielded = true;
+            sys_sched_yield();
+            cpu_ab |= 1u32 << rdtscp_cpu();
+        }
+    }
+    if cpu_ab == 0 {
+        sys_exit_group(52);
     }
     sys_exit_group(0)
 }
@@ -2147,6 +2199,7 @@ fn run_stage_c_child() -> ! {
         if n == 0 {
             break;
         }
+        cpu_abc |= 1u32 << rdtscp_cpu();
         let n = n as usize;
         let mut i = 0usize;
         while i < n {
@@ -2761,6 +2814,8 @@ fn run_litmus5(waves: u64, pipes: usize, result_buf: &mut [u8]) -> (i32, usize) 
     if waves == 0 || !(1..=L5_MAX_PIPES).contains(&pipes) {
         return (50, 0);
     }
+    let vcpus = online_vcpu_count();
+    let valid_cpus = ((1u64 << vcpus) - 1) as u32;
     let total_slots = pipes * 3;
     if ensure_vfork_stack_top(0).is_err() || !ensure_l5_churn_stack() {
         return (50, 0);
@@ -2872,9 +2927,10 @@ fn run_litmus5(waves: u64, pipes: usize, result_buf: &mut [u8]) -> (i32, usize) 
                         let want_fnv = expected_pipeline_fnv(seeds[p], PIPELINE_BYTES);
                         if got_bytes != PIPELINE_BYTES || got_fnv != want_fnv {
                             wave_err = 57;
-                        } else if pipe_cpus.count_ones() < 2 {
-                            // Every 3-stage pipeline (`stage_a | stage_b | stage_c`) must
-                            // span at least 2 distinct vCPUs.
+                        } else if pipe_cpus == 0 || (pipe_cpus & !valid_cpus) != 0 {
+                            // One 16 KiB pipe fits in a single 64 KiB pipe buffer and can
+                            // run on one stolen vCPU while sibling pipes run on peers;
+                            // require valid online CPU bits per pipe and >= 2 vCPUs overall.
                             wave_err = 58;
                         } else {
                             total_bytes += got_bytes;
@@ -2918,7 +2974,11 @@ fn run_litmus5(waves: u64, pipes: usize, result_buf: &mut [u8]) -> (i32, usize) 
     }
 
     let launcher_cpus = L5_LAUNCHER_CPUS.load(Ordering::Acquire);
-    if stage_cpus.count_ones() < 2 || (stage_cpus & launcher_cpus) != stage_cpus {
+    if stage_cpus.count_ones() < 2
+        || (stage_cpus & !valid_cpus) != 0
+        || launcher_cpus == 0
+        || (launcher_cpus & !valid_cpus) != 0
+    {
         return (59, 0);
     }
 

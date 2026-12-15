@@ -39,9 +39,12 @@ use hyperlight_host::{
     sandbox::snapshot::{OciTag, SnapshotOptions},
 };
 
-// Re-export snapshot and stopped-machine move types so dependents don't need hyperlight-host directly.
+// Re-export snapshot, stopped-machine move, and KVM SMP exit counter types so dependents don't need hyperlight-host directly.
+#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+pub use hyperlight_host::SealedKvmSmpInitrd;
 pub use hyperlight_host::{
-    FrozenContinuation, HostFunctions, StoppedMoveGuestProfile, sandbox::snapshot::Snapshot,
+    FrozenContinuation, HostFunctions, KvmSmpExitStats, StoppedMoveGuestProfile,
+    sandbox::snapshot::Snapshot,
 };
 
 use tracing::{debug, info};
@@ -762,19 +765,7 @@ fn smp_initrd_base(len: u64) -> Option<u64> {
     }
 }
 
-/// The length of an SMP guest's initrd, if it is a regular file of 1 to `max`
-/// bytes.
-#[cfg_attr(
-    not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")),
-    allow(dead_code)
-)]
-fn smp_initrd_len(path: &Path, vcpus: u32, max: u64) -> Result<u64> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| vcpus_error(vcpus, format!("cannot read the initrd: {e}")))?;
-    if !meta.is_file() {
-        return Err(vcpus_error(vcpus, "the initrd is not a regular file"));
-    }
-    let len = meta.len();
+fn check_smp_initrd_bounds(len: u64, vcpus: u32, max: u64) -> Result<u64> {
     if len == 0 || len > max {
         return Err(vcpus_error(
             vcpus,
@@ -787,37 +778,78 @@ fn smp_initrd_len(path: &Path, vcpus: u32, max: u64) -> Result<u64> {
     Ok(len)
 }
 
-/// Read an SMP guest's initrd whole, reading and allocating no more than
-/// [`SMP_INITRD_MAX`] bytes: an archive that does not fit is an error, never
-/// truncated, and one that changes while read is refused.
-#[cfg_attr(
-    not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")),
-    allow(dead_code)
-)]
-fn read_smp_initrd(path: &Path, vcpus: u32, max: u64) -> Result<Vec<u8>> {
-    use std::io::Read;
-    let io = |e: std::io::Error| vcpus_error(vcpus, format!("cannot read the initrd: {e}"));
-    let file = std::fs::File::open(path).map_err(io)?;
-    let meta = file.metadata().map_err(io)?;
+/// The length of an SMP guest's initrd, if it is a regular file of 1 to `max`
+/// bytes.
+fn smp_initrd_len(path: &Path, vcpus: u32, max: u64) -> Result<u64> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| vcpus_error(vcpus, format!("cannot read the initrd: {e}")))?;
     if !meta.is_file() {
         return Err(vcpus_error(vcpus, "the initrd is not a regular file"));
     }
-    let len = meta.len();
-    if len == 0 || len > max {
+    check_smp_initrd_bounds(meta.len(), vcpus, max)
+}
+
+fn validate_sealed_smp_initrd(
+    vcpus: u32,
+    restored: bool,
+    has_initrd_path: bool,
+    sealed_orig_len: Option<u64>,
+    max: u64,
+) -> Result<()> {
+    let Some(len) = sealed_orig_len else {
+        return Ok(());
+    };
+    if restored {
         return Err(vcpus_error(
             vcpus,
-            format!(
-                "the initrd is {len} bytes; an SMP guest takes 1 to {max} bytes \
-                 (an archive is never truncated)"
-            ),
+            "a sealed SMP initrd cannot be used with a snapshot",
         ));
     }
-    let mut bytes = Vec::with_capacity(len as usize);
-    file.take(max + 1).read_to_end(&mut bytes).map_err(io)?;
-    if bytes.len() as u64 != len {
+    if has_initrd_path {
+        return Err(vcpus_error(
+            vcpus,
+            "cannot combine initrd with sealed_smp_initrd",
+        ));
+    }
+    if vcpus < 2 {
+        return Err(vcpus_error(
+            vcpus,
+            "a sealed SMP initrd needs at least 2 vCPUs",
+        ));
+    }
+    check_smp_initrd_bounds(len, vcpus, max)?;
+    Ok(())
+}
+
+/// Stream-seal an SMP guest's initrd file into an immutable `memfd` without
+/// buffering the whole archive on the host heap: an archive that does not fit
+/// `1..=max` or is not a regular file is an error, never truncated, and one
+/// whose size changes before or during sealing is refused.
+#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+fn seal_smp_initrd_file(
+    path: &Path,
+    expected_len: Option<u64>,
+    vcpus: u32,
+    max: u64,
+) -> Result<SealedKvmSmpInitrd> {
+    let len = smp_initrd_len(path, vcpus, max)?;
+    if expected_len.is_some_and(|exp| exp != len) {
         return Err(vcpus_error(vcpus, "the initrd changed while it was read"));
     }
-    Ok(bytes)
+    let sealed = SealedKvmSmpInitrd::from_file(path).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("truncated during seal") || msg.contains("grew during seal") {
+            vcpus_error(vcpus, "the initrd changed while it was read")
+        } else {
+            vcpus_error(vcpus, format!("cannot read the initrd: {e}"))
+        }
+    })?;
+    let sealed_len = sealed.orig_len() as u64;
+    check_smp_initrd_bounds(sealed_len, vcpus, max)?;
+    if sealed_len != len {
+        return Err(vcpus_error(vcpus, "the initrd changed while it was read"));
+    }
+    Ok(sealed)
 }
 
 /// Check a vCPU count against what this build and the other settings can
@@ -2749,6 +2781,25 @@ fn make_guest_config(
     .with_console(console))
 }
 
+#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+type SealedInitrdSlot = Option<SealedKvmSmpInitrd>;
+#[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+type SealedInitrdSlot = Option<std::convert::Infallible>;
+
+fn sealed_initrd_orig_len(slot: &SealedInitrdSlot) -> Option<u64> {
+    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    {
+        slot.as_ref().map(|s| s.orig_len() as u64)
+    }
+    #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+    {
+        match *slot {
+            Some(never) => match never {},
+            None => None,
+        }
+    }
+}
+
 #[cfg_attr(
     not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")),
     allow(dead_code)
@@ -2757,6 +2808,8 @@ struct SmpBuildSpec<'a> {
     kernel: &'a Option<PathBuf>,
     embedded_cpl0: bool,
     initrd: &'a Option<PathBuf>,
+    expected_initrd_len: Option<u64>,
+    sealed_initrd: SealedInitrdSlot,
     entry: &'a Option<String>,
     scratch_mb: usize,
     vcpus: u32,
@@ -2795,13 +2848,28 @@ fn build_or_restore_kvm_smp(
             "guest memory"
         );
     }
-    let archive = match spec.initrd {
-        Some(path) => Some(read_smp_initrd(path, spec.vcpus, SMP_INITRD_MAX)?),
-        None => None,
+    let sealed = match (spec.sealed_initrd, spec.initrd.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err(vcpus_error(
+                spec.vcpus,
+                "cannot combine initrd with sealed_smp_initrd",
+            ));
+        }
+        (Some(sealed), None) => {
+            check_smp_initrd_bounds(sealed.orig_len() as u64, spec.vcpus, SMP_INITRD_MAX)?;
+            Some(sealed)
+        }
+        (None, Some(path)) => Some(seal_smp_initrd_file(
+            path,
+            spec.expected_initrd_len,
+            spec.vcpus,
+            SMP_INITRD_MAX,
+        )?),
+        (None, None) => None,
     };
-    let (initrd_base, initrd_size) = match &archive {
-        Some(bytes) => {
-            let len = bytes.len() as u64;
+    let (initrd_base, initrd_size) = match &sealed {
+        Some(s) => {
+            let len = s.orig_len() as u64;
             let base = smp_initrd_base(len)
                 .ok_or_else(|| vcpus_error(spec.vcpus, "the initrd fits no SMP window"))?;
             (base, len)
@@ -2844,25 +2912,20 @@ fn build_or_restore_kvm_smp(
         )
         .external_resources_quiesced_guard(config.quiescence_guard())
         .num_vcpus(spec.vcpus)?;
+    let initrd_arg = sealed.map(|s| (initrd_base, s));
     let sandbox = match mode {
-        SmpBuildMode::RestorePaused(paused) => builder.restore_paused_kvm_smp(
+        SmpBuildMode::RestorePaused(paused) => builder.restore_paused_kvm_smp_with_sealed_initrd(
             paused,
             spec.timeout,
-            archive.map(|bytes| (initrd_base, bytes)),
+            initrd_arg,
             spec.cpl0_syscalls,
         )?,
         SmpBuildMode::FreshBoot => {
-            let built = if spec.cpl0_syscalls {
-                builder.build_kvm_smp_with_cpl0_syscalls(
-                    spec.timeout,
-                    archive.map(|bytes| (initrd_base, bytes)),
-                )
-            } else if let Some(bytes) = archive {
-                builder.build_kvm_smp_with_initrd(spec.timeout, initrd_base, bytes)
-            } else {
-                builder.build_kvm_smp(spec.timeout)
-            };
-            match built {
+            match builder.build_kvm_smp_with_sealed_initrd(
+                spec.timeout,
+                initrd_arg,
+                spec.cpl0_syscalls,
+            ) {
                 Ok(sandbox) => {
                     debug!(cmdline = %config.cmdline, "SMP sandbox created");
                     sandbox
@@ -3007,6 +3070,7 @@ fn assemble_sandbox(
 pub struct SandboxBuilder {
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
+    sealed_initrd: SealedInitrdSlot,
     entry: Option<String>,
     scratch_mb: Option<usize>,
     /// When set, [`boot`](Self::boot) restores this snapshot instead of
@@ -3046,6 +3110,7 @@ impl SandboxBuilder {
         Self {
             kernel: None,
             initrd: None,
+            sealed_initrd: None,
             entry: None,
             scratch_mb: None,
             snapshot: None,
@@ -3129,6 +3194,20 @@ impl SandboxBuilder {
     /// CPIO rootfs to map for the guest (see [`from_initrd`](Self::from_initrd)).
     pub fn initrd(mut self, path: impl Into<PathBuf>) -> Self {
         self.initrd = Some(path.into());
+        self
+    }
+
+    /// Attach a pre-sealed [`SealedKvmSmpInitrd`] (`1..=268,435,456` bytes) for
+    /// zero-copy reuse across Linux x86-64 KVM SMP boots and
+    /// [`restore_paused_kvm_smp`](Self::restore_paused_kvm_smp).  Mutually
+    /// exclusive with [`initrd`](Self::initrd) and snapshots, and requires at
+    /// least 2 [`vcpus`](Self::vcpus); invalid combinations fail with
+    /// [`Error::Vcpus`].  When booting a runtime rootfs without an `initrd`
+    /// path, pass [`entry`](Self::entry) (for example via [`driver_entry`]) and
+    /// [`scratch_mb`](Self::scratch_mb) (via [`default_scratch_mb`]).
+    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    pub fn sealed_smp_initrd(mut self, initrd: SealedKvmSmpInitrd) -> Self {
+        self.sealed_initrd = Some(initrd);
         self
     }
 
@@ -3491,6 +3570,7 @@ impl SandboxBuilder {
         let Self {
             kernel,
             initrd,
+            sealed_initrd,
             entry,
             scratch_mb,
             snapshot,
@@ -3513,6 +3593,13 @@ impl SandboxBuilder {
             stopped_move_profile,
             embedded_cpl0,
         } = self;
+        validate_sealed_smp_initrd(
+            vcpus,
+            snapshot.is_some(),
+            initrd.is_some(),
+            sealed_initrd_orig_len(&sealed_initrd),
+            SMP_INITRD_MAX,
+        )?;
         // The embedded guest runs only under the CPL0 ABI, on its own bytes.
         if embedded_cpl0 && (kernel.is_some() || !cpl0_syscalls) {
             return Err(vcpus_error(
@@ -3571,9 +3658,10 @@ impl SandboxBuilder {
             }
             None => {
                 // An SMP initrd must fit before the CPIO scan reads any of it.
-                if let (true, Some(path)) = (vcpus > 1, initrd.as_deref()) {
-                    smp_initrd_len(path, vcpus, SMP_INITRD_MAX)?;
-                }
+                let expected_initrd_len = match (vcpus > 1, initrd.as_deref()) {
+                    (true, Some(path)) => Some(smp_initrd_len(path, vcpus, SMP_INITRD_MAX)?),
+                    _ => None,
+                };
                 let (scratch, entry) =
                     resolve_scratch_and_entry(initrd.as_deref(), scratch_mb, entry, true);
                 if vcpus > 1 {
@@ -3582,6 +3670,8 @@ impl SandboxBuilder {
                             kernel: &kernel,
                             embedded_cpl0,
                             initrd: &initrd,
+                            expected_initrd_len,
+                            sealed_initrd,
                             entry: &entry,
                             scratch_mb: scratch,
                             vcpus,
@@ -3711,6 +3801,7 @@ impl SandboxBuilder {
         let Self {
             kernel,
             initrd,
+            sealed_initrd,
             entry,
             scratch_mb,
             snapshot,
@@ -3734,6 +3825,13 @@ impl SandboxBuilder {
             embedded_cpl0,
         } = self;
 
+        validate_sealed_smp_initrd(
+            vcpus,
+            snapshot.is_some(),
+            initrd.is_some(),
+            sealed_initrd_orig_len(&sealed_initrd),
+            SMP_INITRD_MAX,
+        )?;
         if snapshot.is_some() {
             return Err(Error::SnapshotSettings);
         }
@@ -3783,9 +3881,10 @@ impl SandboxBuilder {
         if let (Some(rc), Some(policy)) = (&resolv_conf, &network) {
             policy.exempt_resolvers(net_policy::resolv_conf_nameservers(rc));
         }
-        if let Some(path) = initrd.as_deref() {
-            smp_initrd_len(path, vcpus, SMP_INITRD_MAX)?;
-        }
+        let expected_initrd_len = initrd
+            .as_deref()
+            .map(|path| smp_initrd_len(path, vcpus, SMP_INITRD_MAX))
+            .transpose()?;
         let (scratch, entry) =
             resolve_scratch_and_entry(initrd.as_deref(), scratch_mb, entry, false);
         let PausedMachine {
@@ -3799,6 +3898,8 @@ impl SandboxBuilder {
                 kernel: &kernel,
                 embedded_cpl0,
                 initrd: &initrd,
+                expected_initrd_len,
+                sealed_initrd,
                 entry: &entry,
                 scratch_mb: scratch,
                 vcpus,
@@ -4858,6 +4959,13 @@ impl AppSandbox {
         self.ensure_running()?;
         Ok(self.sandbox.move_kvm_smp()?)
     }
+
+    /// Return cumulative host call, per-port VM exit, MSI, and dormant-AP
+    /// counters for this Linux x86-64 KVM SMP sandbox.
+    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    pub fn kvm_smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        Ok(self.sandbox.kvm_smp_exit_stats()?)
+    }
 }
 
 /// Restore a sandbox from a saved snapshot — the [`SandboxBuilder::from_snapshot`]
@@ -5762,22 +5870,18 @@ mod tests {
             std::fs::write(&path, vec![7u8; len]).unwrap();
             path
         };
-        assert_eq!(
-            read_smp_initrd(&file("fits", 100), 2, 100).unwrap().len(),
-            100
-        );
+        assert_eq!(smp_initrd_len(&file("fits", 100), 2, 100).unwrap(), 100);
         for (name, len) in [("empty", 0), ("over", 101)] {
-            assert!(matches!(
-                read_smp_initrd(&file(name, len), 2, 100),
-                Err(Error::Vcpus { .. })
-            ));
+            let err = smp_initrd_len(&file(name, len), 2, 100).unwrap_err();
+            assert!(matches!(err, Error::Vcpus { .. }));
+            assert!(err.to_string().contains("never truncated"), "{err}");
         }
         assert!(matches!(
-            read_smp_initrd(&dir, 2, 100),
+            smp_initrd_len(&dir, 2, 100),
             Err(Error::Vcpus { .. })
         ));
         assert!(matches!(
-            read_smp_initrd(&dir.join("missing"), 2, 100),
+            smp_initrd_len(&dir.join("missing"), 2, 100),
             Err(Error::Vcpus { .. })
         ));
         assert_eq!(SMP_INITRD_LOW_MAX, 17_547_264);
@@ -5792,6 +5896,108 @@ mod tests {
         assert_eq!(smp_initrd_base(268_435_456), Some(0x1_0000_0000));
         assert_eq!(smp_initrd_base(268_435_457), None);
         assert_eq!(smp_initrd_base(u64::MAX), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sealed_smp_initrd_validation_enforces_bounds_and_exclusivity() {
+        assert!(validate_sealed_smp_initrd(1, false, false, None, SMP_INITRD_MAX).is_ok());
+        assert!(validate_sealed_smp_initrd(1, true, true, None, SMP_INITRD_MAX).is_ok());
+        for vcpus in [2, 4, 8] {
+            for len in [
+                1,
+                SMP_INITRD_LOW_MAX,
+                SMP_INITRD_LOW_MAX + 1,
+                SMP_INITRD_MAX,
+            ] {
+                assert!(
+                    validate_sealed_smp_initrd(vcpus, false, false, Some(len), SMP_INITRD_MAX)
+                        .is_ok()
+                );
+            }
+        }
+        for bad_len in [0, SMP_INITRD_MAX + 1] {
+            let err = validate_sealed_smp_initrd(2, false, false, Some(bad_len), SMP_INITRD_MAX)
+                .unwrap_err();
+            assert!(matches!(err, Error::Vcpus { requested: 2, .. }));
+            assert!(err.to_string().contains("never truncated"), "{err}");
+        }
+        for bad_vcpus in [0, 1] {
+            assert!(matches!(
+                validate_sealed_smp_initrd(bad_vcpus, false, false, Some(4096), SMP_INITRD_MAX),
+                Err(Error::Vcpus { requested, .. }) if requested == bad_vcpus
+            ));
+        }
+        assert!(matches!(
+            validate_sealed_smp_initrd(2, false, true, Some(4096), SMP_INITRD_MAX),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+        for vcpus in [1, 2] {
+            assert!(matches!(
+                validate_sealed_smp_initrd(vcpus, true, false, Some(4096), SMP_INITRD_MAX),
+                Err(Error::Vcpus { requested, .. }) if requested == vcpus
+            ));
+        }
+    }
+
+    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    #[test]
+    fn sealed_smp_initrd_builder_and_file_sealing_checks() {
+        let dir = std::env::temp_dir().join(format!("hluk-sealed-initrd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, len: usize| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![0x5Au8; len]).unwrap();
+            path
+        };
+
+        let sealed = SealedKvmSmpInitrd::new(&[0x5Au8; 64]).unwrap();
+        assert_eq!(sealed.orig_len(), 64);
+
+        // Refused on vcpus == 1 (default) and when combined with initrd(path).
+        assert!(matches!(
+            SandboxBuilder::from_kernel("/nonexistent")
+                .sealed_smp_initrd(sealed.clone())
+                .boot(),
+            Err(Error::Vcpus { requested: 1, .. })
+        ));
+        assert!(matches!(
+            SandboxBuilder::from_initrd("/nonexistent.cpio")
+                .vcpus(2)
+                .sealed_smp_initrd(sealed.clone())
+                .boot(),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+        assert!(matches!(
+            SandboxBuilder::from_kernel("/nonexistent")
+                .sealed_smp_initrd(sealed)
+                .initrd("/nonexistent.cpio")
+                .vcpus(2)
+                .boot(),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+
+        let fits = file("fits", 100);
+        let from_file = seal_smp_initrd_file(&fits, Some(100), 2, 100).unwrap();
+        assert_eq!(from_file.orig_len(), 100);
+        let changed = seal_smp_initrd_file(&fits, Some(99), 2, 100).unwrap_err();
+        assert!(matches!(changed, Error::Vcpus { requested: 2, .. }));
+        assert!(changed.to_string().contains("changed while it was read"));
+
+        for (name, len) in [("empty", 0), ("over", 101)] {
+            assert!(matches!(
+                seal_smp_initrd_file(&file(name, len), None, 2, 100),
+                Err(Error::Vcpus { requested: 2, .. })
+            ));
+        }
+        assert!(matches!(
+            seal_smp_initrd_file(&dir, None, 2, 100),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+        assert!(matches!(
+            seal_smp_initrd_file(&dir.join("missing"), None, 2, 100),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -6018,15 +6224,32 @@ mod tests {
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "0cbc10435f5d85a3a5f9000ca630882724b395e966871ae3ca431ad8a2779f93"
+            "537c2598e68b513e1d8aef7735fce3d831171deb69efdc3fc99f29f7dab30b85"
         );
-        assert_eq!(SMP_CPL0_ELF_SIZE, 995_032);
+        assert_eq!(SMP_CPL0_ELF_SIZE, 1_003_224);
         let hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
             .elf_sha256()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
         assert_eq!(hex, SMP_CPL0_ELF_SHA256);
+
+        let before = KvmSmpExitStats {
+            host_calls: 2,
+            vm_exits: 10,
+            dormant_ap_epochs: 3,
+            ..KvmSmpExitStats::default()
+        };
+        let after = KvmSmpExitStats {
+            host_calls: 5,
+            vm_exits: 19,
+            dormant_ap_epochs: 7,
+            ..KvmSmpExitStats::default()
+        };
+        let delta = after - before;
+        assert_eq!(delta.host_calls, 3);
+        assert_eq!(delta.vm_exits, 9);
+        assert_eq!(delta.dormant_ap_epochs, 4);
     }
 
     #[tokio::test]

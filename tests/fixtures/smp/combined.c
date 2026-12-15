@@ -30,6 +30,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <uk/plat/smp.h>
+#include <uk/thread.h>
 
 #include "hl_fc.h"
 #include "hl_env.h"
@@ -271,9 +272,13 @@ static void *candidate(void *arg)
 	static void *(*const body[3])(void *) = { fs_worker, net_worker,
 						   deadline_worker };
 	unsigned idx = (unsigned)(uintptr_t)arg;
-	unsigned c = ukplat_smp_idx(), r, i;
+	unsigned c, r, i;
 	long long t0 = now_ms();
 
+#ifdef UK_THREADF_PINNED
+	uk_thread_pin(uk_thread_current());
+#endif
+	c = ukplat_smp_idx();
 	cand_cpu[idx] = c;
 	if (c == 0)
 		return NULL;

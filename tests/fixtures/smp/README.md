@@ -15,7 +15,7 @@ None is built or embedded by default Cargo builds.
   two read-only SMP initrd windows (`0xFEF00000` up to `17,547,264` bytes;
   `0x100000000` up to `268,435,456` bytes), zero page-tail padding, known entry
   bytes (`hello` or `etc/hosts`), and `TRAILER!!!`.
-- `combined.c` (`6c59b0a6cdb0ae073c8e2a97b6bcc6bd88340d19e660c7edbbccdf5bafa40838`):
+- `combined.c` (`a313c8f786edd572e707473d94de0ba481f06a06aec2a95d5002728287aedbf6`):
   Litmus #4 guest (`HLUK_SMP_COMBINED_KERNEL`, host half in
   `tests/smp_combined.rs`).  A BSP driver parks on an asynchronous
   `combined.hold` `HostCall` while three candidate workers on distinct APs
@@ -30,7 +30,7 @@ fixtures require all eight VFS/devfs/hostfs Kconfig symbols enabled together:
 `CONFIG_LIBDEVFS`, `CONFIG_LIBDEVFS_AUTOMOUNT`, `CONFIG_LIBHOSTFS`, and
 `CONFIG_LIBUKRANDOM`.
 
-## `hl_litmusdriver.rs` (`7e4d9e860d9e50958d0c0984e2a76f2284f42befd4efd836b64582ae3ecd3600`)
+## `hl_litmusdriver.rs` (`dfdc52a1e5e570cbae7ca0ca99f6a67a956fe134c7269244f8863a4b9bd4104a`)
 
 `#![no_std]` static-PIE Linux x86-64 `/dev/hlcall` guest driver compiled
 offline by `tests/smp.rs` via `rustc` and packed into an in-memory `newc` CPIO
