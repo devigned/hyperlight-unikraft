@@ -4,6 +4,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Prerelease] - Unreleased
 
+### Added
+
+- Linux x86-64 KVM multi-vCPU execution (`2..=8` vCPUs) behind the `smp` and
+  `smp-embedded-guest` features (`SandboxBuilder::vcpus`,
+  `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::from_embedded_smp_cpl0`,
+  `SandboxBuilder::smp_timeout`, `hluk run --cpus`, `run.cpus` in `hluk.toml`,
+  and `hluk run --smp-cpl0`), with two fixed read-only CPIO initrd windows up to
+  268,435,456 bytes (256 MiB), concurrent AP `fs_*` and `net_*` host calls, and
+  explicit 1-to-N snapshot refusal (`Error::Vcpus`; see [`docs/smp.md`](docs/smp.md)).
+- Linear 1-to-1 stopped-machine live move (`PausedMachine`,
+  `AppSandbox::pause_kvm_smp`, `AppSandbox::resume_paused_kvm_smp`,
+  `AppSandbox::move_kvm_smp`, `SandboxBuilder::restore_paused_kvm_smp`, and
+  `AppSandbox::is_external_resources_quiesced`) for Linux x86-64 KVM
+  split-irqchip SMP sandboxes (`enable_apicv=N`), gated by external-resource
+  quiescence across `HostFs`, `SocketTable`, and pending async host calls, and
+  supporting in-place recovery of sandboxes cancelled by
+  `InterruptHandle::kill()`.
+- `StdinCanceller` (`AppSandbox::stdin_canceller`), ending in-progress Unix
+  `ReadStdin` waits in 50 ms poll slices (and on `AppSandbox` drop) so host
+  cancellation does not leave a vCPU blocked on standard input.
+
+### Changed
+
+- Migrated host/guest wire codecs and embedded kernels to Hyperlight ABI 14;
+  snapshots saved by v0.22.0 and earlier releases are refused and must be saved
+  again.
+
 ## [v0.22.0]
 
 ### Added
