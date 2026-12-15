@@ -127,19 +127,21 @@ pub struct RunArgs {
     #[arg(long, value_name = "MIB|max")]
     scratch_mb: Option<ScratchArg>,
 
-    /// Number of vCPUs (default 1). More than one needs Linux x86-64 KVM,
-    /// 8 at most, no snapshot, and an explicit SMP guest: a self-contained
-    /// SMP kernel (`--kernel`) or the embedded one (`--smp-cpl0`). `--cpus`
-    /// alone selects neither; hluk never falls back to one vCPU.
+    /// Number of vCPUs (default 1). More than one needs Linux x86-64 KVM or
+    /// macOS Apple Silicon HVF, 8 at most, no snapshot, and an explicit SMP
+    /// guest: a self-contained SMP kernel (`--kernel`) or the embedded one
+    /// (`--smp-cpl0` / `--smp-elf`). `--cpus` alone selects neither; hluk
+    /// never falls back to one vCPU.
     #[arg(long, value_name = "N")]
     cpus: Option<u32>,
 
-    /// Boot the SMP guest embedded in this build with the CPL0 syscall ABI
-    /// (Linux ELF guests such as Python). Needs a `smp-embedded-guest` build
-    /// on Linux x86-64, whose build verified the ELF's pinned SHA-256, and
-    /// `--cpus` of 2 or more, which alone does not select it. No cache,
-    /// kernel path or download is used. Fresh boot only: no warm snapshot.
-    #[arg(long, conflicts_with_all = ["kernel", "warm"])]
+    /// Boot the SMP guest embedded in this build for Linux ELF rootfs images
+    /// (such as Python, C, or Bash). Needs a `smp-embedded-guest` build on
+    /// Linux x86-64 or macOS Apple Silicon, whose build verified the ELF's
+    /// pinned SHA-256, and `--cpus` of 2 or more, which alone does not select
+    /// it. No cache, kernel path or download is used. Fresh boot only: no warm
+    /// snapshot.
+    #[arg(long, visible_alias = "smp-elf", conflicts_with_all = ["kernel", "warm"])]
     smp_cpl0: bool,
 
     /// Inline code to execute (alternative to a script file).
@@ -1211,22 +1213,26 @@ fn check_smp_request_with(
     }
     if !cfg!(all(
         feature = "smp-embedded-guest",
-        target_os = "linux",
-        target_arch = "x86_64"
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
     )) {
         return Err("--smp-cpl0: this build does not embed the SMP guest \
-                    (needs the `smp-embedded-guest` feature on Linux x86-64)"
+                    (needs the `smp-embedded-guest` feature on Linux x86-64 or macOS Apple Silicon)"
             .into());
     }
     Ok(true)
 }
 
-/// The builder for `--smp-cpl0`: the guest this build embeds, plus any rootfs.
+/// The builder for `--smp-cpl0` / `--smp-elf`: the guest this build embeds, plus any rootfs.
 fn embedded_smp_cpl0_builder(rootfs: Option<&Path>) -> CliResult<SandboxBuilder> {
     #[cfg(all(
         feature = "smp-embedded-guest",
-        target_os = "linux",
-        target_arch = "x86_64"
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
     ))]
     {
         let b = SandboxBuilder::from_embedded_smp_cpl0();
@@ -1237,8 +1243,10 @@ fn embedded_smp_cpl0_builder(rootfs: Option<&Path>) -> CliResult<SandboxBuilder>
     }
     #[cfg(not(all(
         feature = "smp-embedded-guest",
-        target_os = "linux",
-        target_arch = "x86_64"
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
     )))]
     {
         let _ = rootfs;
@@ -1784,16 +1792,23 @@ mod tests {
         let args = run_args(&["--initrd", "x", "--cpus", "2"]);
         assert!(!args.smp_cpl0);
         assert!(!matches!(check_smp_request(&args, None), Ok(true)));
+        let alias = run_args(&["--initrd", "x", "--smp-elf", "--cpus", "2"]);
+        assert!(alias.smp_cpl0);
         let one = run_args(&["--initrd", "x", "--smp-cpl0"]);
         let err = check_smp_request(&one, None).unwrap_err().to_string();
         assert!(err.contains("--cpus of 2"), "{err}");
         if !cfg!(all(
             feature = "smp-embedded-guest",
-            target_os = "linux",
-            target_arch = "x86_64"
+            any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
         )) {
             let two = run_args(&["--initrd", "x", "--smp-cpl0", "--cpus", "2"]);
             assert!(check_smp_request(&two, None).is_err());
+        } else {
+            let two = run_args(&["--initrd", "x", "--smp-elf", "--cpus", "2"]);
+            assert!(matches!(check_smp_request(&two, None), Ok(true)));
         }
     }
 

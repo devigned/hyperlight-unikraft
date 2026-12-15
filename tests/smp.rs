@@ -1,14 +1,20 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-//! Multi-vCPU boot of a self-contained SMP native kernel on Linux x86-64 KVM.
+//! Multi-vCPU boot and runtime tests on Linux x86-64 KVM and macOS Apple Silicon HVF.
 //!
 //! Needs the `smp` feature, a Hyperlight carrying the SMP host API and a
 //! matching SMP-capable native kernel (`HLUK_SMP_KERNEL`, optionally pinned by
 //! `HLUK_SMP_KERNEL_SHA256`).  Without the kernel the tests fail rather than
 //! silently skip: a missing paired artifact is not a pass.
 
-#![cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
 
 use hyperlight_unikraft::{NetworkPolicy, SandboxBuilder, Yield};
 
@@ -17,10 +23,18 @@ fn kernel() -> std::path::PathBuf {
         .expect("HLUK_SMP_KERNEL must name the paired SMP native kernel");
     let p = std::path::PathBuf::from(p);
     if let Ok(want) = std::env::var("HLUK_SMP_KERNEL_SHA256") {
-        let out = std::process::Command::new("sha256sum")
-            .arg(&p)
-            .output()
-            .unwrap();
+        let out = if cfg!(target_os = "macos") {
+            std::process::Command::new("shasum")
+                .args(["-a", "256"])
+                .arg(&p)
+                .output()
+                .unwrap()
+        } else {
+            std::process::Command::new("sha256sum")
+                .arg(&p)
+                .output()
+                .unwrap()
+        };
         let got = String::from_utf8_lossy(&out.stdout);
         assert!(got.starts_with(&want), "kernel digest mismatch: {got}");
     }
@@ -221,7 +235,7 @@ async fn smp_fresh_boot_maps_small_and_large_initrds() {
         std::fs::write(&path, bytes).unwrap();
         boot_initrd(&path, len).await;
         if matches!(len, 248 | 17_547_265) {
-            let sealed = hyperlight_unikraft::SealedKvmSmpInitrd::from_file(&path).unwrap();
+            let sealed = hyperlight_unikraft::SealedSmpInitrd::from_file(&path).unwrap();
             let base = if len <= 17_547_264 {
                 0xfef00000u64
             } else {
@@ -301,14 +315,19 @@ async fn smp_linux_elf_python_smoke() {
         .smp_cpl0_syscalls(true)
         .boot()
         .unwrap();
-    let stats_before = sb.kvm_smp_exit_stats().unwrap();
+    let stats_before = sb.smp_exit_stats().unwrap();
     sb.run("import sys; print('hluk-smp-' + str(6 * 7), sys.version.split()[0])")
         .await
         .unwrap();
-    let delta = sb.kvm_smp_exit_stats().unwrap() - stats_before;
+    let delta = sb.smp_exit_stats().unwrap() - stats_before;
     assert!(
-        delta.host_calls >= 1 && delta.vm_exits >= 1 && delta.halt_exits >= 1,
-        "unexpected KVM SMP exit delta: {delta:?}"
+        delta.virtq_notify_exits >= 1 && delta.vm_exits >= 1 && delta.halt_exits >= 1,
+        "unexpected SMP exit delta: {delta:?}"
+    );
+    #[cfg(target_os = "linux")]
+    assert!(
+        delta.host_calls >= 1,
+        "unexpected KVM SMP host_calls delta: {delta:?}"
     );
     let out = sb.drain_output();
     assert!(out.contains("hluk-smp-42 3."), "{out}");
@@ -649,6 +668,7 @@ fn cpu_lines_after(out: &str, head: &str) -> Vec<u32> {
 
 // ── 1-to-1 PausedMachine live move, external quiescence & SMP litmus (#1–#3, #5, #6) ──
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 mod stopped_machine_litmus {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1687,5 +1707,403 @@ while True:
             .unwrap();
         let out = sb.drain_output();
         assert!(out.contains("py-recovered pong:ok"), "{out:?}");
+    }
+}
+
+// ── Cross-platform fresh-boot SMP runtimes, SealedSmpInitrd, execve & kill() ──
+
+mod multi_vcpu_runtimes {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    use hyperlight_unikraft::{
+        Mount, NetworkPolicy, SandboxBuilder, SealedSmpInitrd, default_scratch_mb,
+    };
+
+    fn smp_kernel_base() -> SandboxBuilder {
+        match std::env::var_os("HLUK_SMP_SYSCALL_KERNEL") {
+            Some(kernel) => SandboxBuilder::from_kernel(kernel).smp_cpl0_syscalls(true),
+            #[cfg(feature = "smp-embedded-guest")]
+            None => SandboxBuilder::from_embedded_smp_elf(),
+            #[cfg(not(feature = "smp-embedded-guest"))]
+            None => panic!(
+                "HLUK_SMP_SYSCALL_KERNEL must name the SMP elfloader \
+                 (or enable `smp-embedded-guest`)"
+            ),
+        }
+    }
+
+    fn vcpu_sweep() -> Vec<u32> {
+        if let Some(raw) = std::env::var_os("HLUK_SMP_VCPUS") {
+            let n: u32 = raw.to_string_lossy().parse().expect("HLUK_SMP_VCPUS");
+            assert!(n >= 2, "HLUK_SMP_VCPUS must be >= 2");
+            vec![n]
+        } else {
+            vec![2, 4, 8]
+        }
+    }
+
+    fn env_path(name: &str, fallback_rels: &[&str]) -> PathBuf {
+        if let Some(p) = std::env::var_os(name) {
+            return PathBuf::from(p);
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in fallback_rels {
+            let candidate = root.join(rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        root.join(fallback_rels[0])
+    }
+
+    /// Fresh-boot SMP execution for Bash (`bash-rootfs.cpio`) and C (`c-rootfs.cpio`
+    /// + PIE guest executables via `vfork` + `execve`) across 2, 4, and 8 vCPUs.
+    #[tokio::test]
+    async fn smp_c_and_bash_fresh_boot_and_execve() {
+        let bash_rootfs = env_path(
+            "HLUK_SMP_BASH_ROOTFS",
+            &[
+                "build-elfloader/bash-rootfs.cpio",
+                "build-elfloader/bash.cpio",
+            ],
+        );
+        let c_rootfs = env_path(
+            "HLUK_SMP_C_ROOTFS",
+            &["build-elfloader/c-rootfs.cpio", "build-elfloader/c.cpio"],
+        );
+        let c_bins = env_path("HLUK_SMP_C_BINS", &["build-elfloader/bins/c"]);
+
+        for vcpus in vcpu_sweep() {
+            let work = tempfile::tempdir().unwrap();
+            std::fs::write(work.path().join("in.txt"), b"alpha\nbeta\ngamma\n").unwrap();
+
+            // Bash runtime: subshells + external `execve` commands + hostfs writes.
+            let mut bash = smp_kernel_base()
+                .initrd(&bash_rootfs)
+                .scratch_mb(256)
+                .vcpus(vcpus)
+                .mount(Mount::rw(work.path(), "/mnt/work"))
+                .echo_output(false)
+                .boot()
+                .unwrap();
+            bash.run(format!(
+                "lines=$(wc -l < /mnt/work/in.txt | tr -d ' '); \
+                 printf 'bash-v{vcpus}-lines=%s\\n' \"$lines\" | tee /mnt/work/out.txt"
+            ))
+            .await
+            .unwrap();
+            let out = bash.drain_output();
+            assert!(
+                out.contains(&format!("bash-v{vcpus}-lines=3")),
+                "vcpus={vcpus}: {out:?}"
+            );
+            assert_eq!(
+                std::fs::read_to_string(work.path().join("out.txt")).unwrap(),
+                format!("bash-v{vcpus}-lines=3\n")
+            );
+            drop(bash);
+
+            // C runtime: `hl_cdriver` spawns PIE ELF binaries from `/mnt/bin` via `execve`.
+            let mut c_sb = smp_kernel_base()
+                .initrd(&c_rootfs)
+                .scratch_mb(64)
+                .vcpus(vcpus)
+                .mount(Mount::rw(&c_bins, "/mnt/bin"))
+                .env("MY_VAR", "smp_ok")
+                .env("DEBUG", "1")
+                .env("GREETING", format!("vcpus_{vcpus}"))
+                .echo_output(false)
+                .boot()
+                .unwrap();
+            c_sb.run("/mnt/bin/hello").await.unwrap();
+            c_sb.run("/mnt/bin/env_vars").await.unwrap();
+            let c_out = c_sb.drain_output();
+            assert!(c_out.contains("Hello"), "vcpus={vcpus}: {c_out:?}");
+            assert!(
+                c_out.contains("MY_VAR=smp_ok")
+                    && c_out.contains(&format!("GREETING=vcpus_{vcpus}")),
+                "vcpus={vcpus}: {c_out:?}"
+            );
+            drop(c_sb);
+        }
+    }
+
+    /// `SealedSmpInitrd` zero-copy reuse across both fixed initrd windows:
+    /// `c.cpio` (`<= 17.5 MiB` low window at `0xFEF0_0000`) and `python.cpio`
+    /// (`> 17.5 MiB` high window at `0x1_0000_0000`) across 2, 4, and 8 vCPUs.
+    #[tokio::test]
+    async fn smp_sealed_initrd_reuse_across_low_and_high_windows() {
+        let c_rootfs = env_path(
+            "HLUK_SMP_C_ROOTFS",
+            &["build-elfloader/c-rootfs.cpio", "build-elfloader/c.cpio"],
+        );
+        let py_rootfs = env_path(
+            "HLUK_SMP_SYSCALL_ROOTFS",
+            &[
+                "build-elfloader/python-rootfs.cpio",
+                "build-elfloader/python.cpio",
+            ],
+        );
+        let c_bins = env_path("HLUK_SMP_C_BINS", &["build-elfloader/bins/c"]);
+
+        let c_sealed = SealedSmpInitrd::from_file(&c_rootfs).unwrap();
+        let py_sealed = SealedSmpInitrd::from_file(&py_rootfs).unwrap();
+        assert!(
+            c_sealed.orig_len() <= 0x10B_C000,
+            "expected c.cpio in low initrd window, got {} bytes",
+            c_sealed.orig_len()
+        );
+        assert!(
+            py_sealed.orig_len() > 0x10B_C000,
+            "expected python.cpio in high initrd window, got {} bytes",
+            py_sealed.orig_len()
+        );
+        let c_scratch = default_scratch_mb(&c_rootfs);
+        let py_scratch = default_scratch_mb(&py_rootfs);
+
+        for vcpus in vcpu_sweep() {
+            let mut c_sb = smp_kernel_base()
+                .sealed_smp_initrd(c_sealed.clone())
+                .entry("/usr/local/bin/hl_cdriver")
+                .scratch_mb(c_scratch)
+                .vcpus(vcpus)
+                .mount(Mount::ro(&c_bins, "/mnt/bin"))
+                .echo_output(false)
+                .boot()
+                .unwrap();
+            c_sb.run("/mnt/bin/hello").await.unwrap();
+            assert!(c_sb.drain_output().contains("Hello"));
+            drop(c_sb);
+
+            let mut py_sb = smp_kernel_base()
+                .sealed_smp_initrd(py_sealed.clone())
+                .entry("/usr/local/bin/hl_pydriver")
+                .scratch_mb(py_scratch)
+                .vcpus(vcpus)
+                .echo_output(false)
+                .boot()
+                .unwrap();
+            py_sb
+                .run(format!("print('sealed-py-v{vcpus}=' + str(7 * {vcpus}))"))
+                .await
+                .unwrap();
+            let out = py_sb.drain_output();
+            assert!(
+                out.contains(&format!("sealed-py-v{vcpus}={}", 7 * vcpus)),
+                "{out:?}"
+            );
+            drop(py_sb);
+        }
+    }
+
+    /// Combined multi-vCPU Linux ELF workload (`4` and `8` vCPUs): concurrent
+    /// Python threads driving compute, `HostFs` reads/writes, `SocketTable` TCP
+    /// loopback to a host listener, and child-process `execve` (`subprocess.run`).
+    #[tokio::test]
+    async fn smp_combined_elf_execve_hostfs_and_hostsock() {
+        let py_rootfs = env_path(
+            "HLUK_SMP_SYSCALL_ROOTFS",
+            &[
+                "build-elfloader/python-rootfs.cpio",
+                "build-elfloader/python.cpio",
+            ],
+        );
+        let c_bins = env_path("HLUK_SMP_C_BINS", &["build-elfloader/bins/c"]);
+        let counts = if std::env::var_os("HLUK_SMP_VCPUS").is_some() {
+            vcpu_sweep()
+        } else {
+            vec![4, 8]
+        };
+
+        for vcpus in counts {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut req = [0u8; 64];
+                let n = stream.read(&mut req).unwrap();
+                let mut reply = b"echo:".to_vec();
+                reply.extend_from_slice(&req[..n]);
+                stream.write_all(&reply).unwrap();
+            });
+
+            let work = tempfile::tempdir().unwrap();
+            std::fs::write(work.path().join("seed.txt"), b"seed-payload\n").unwrap();
+
+            let mut sb = smp_kernel_base()
+                .initrd(&py_rootfs)
+                .scratch_mb(256)
+                .vcpus(vcpus)
+                .mount(Mount::rw(work.path(), "/mnt/work"))
+                .mount(Mount::ro(&c_bins, "/mnt/bin"))
+                .network(NetworkPolicy::AllowAll)
+                .echo_output(false)
+                .boot()
+                .unwrap();
+
+            let code = format!(
+                r#"
+import hashlib, socket, subprocess, threading
+
+results = {{}}
+lock = threading.Lock()
+
+def role_compute():
+    h = hashlib.sha256(b'hluk-smp' * 4096).hexdigest()[:16]
+    with lock:
+        results['compute'] = h
+
+def role_fs():
+    with open('/mnt/work/seed.txt', 'rb') as f:
+        data = f.read()
+    with open('/mnt/work/written.txt', 'wb') as out:
+        out.write(data.upper())
+    with lock:
+        results['fs'] = len(data)
+
+def role_net():
+    with socket.create_connection(('127.0.0.1', {port}), timeout=10.0) as s:
+        s.sendall(b'ping-{vcpus}')
+        got = s.recv(64).decode()
+    with lock:
+        results['net'] = got
+
+def role_exec():
+    proc = subprocess.run(['/mnt/bin/hello'], capture_output=True, text=True, check=True)
+    with lock:
+        results['exec'] = 'Hello' in proc.stdout
+
+threads = [threading.Thread(target=fn) for fn in (role_compute, role_fs, role_net)]
+for t in threads:
+    t.start()
+for t in threads:
+    t.join()
+role_exec()
+print('COMBINED_OK', results['fs'], results['net'], results['exec'], len(results['compute']))
+"#
+            );
+            sb.run(code).await.unwrap();
+            server.join().unwrap();
+            let out = sb.drain_output();
+            assert!(
+                out.contains(&format!("COMBINED_OK 13 echo:ping-{vcpus} True 16")),
+                "vcpus={vcpus}: {out:?}"
+            );
+            assert_eq!(
+                std::fs::read(work.path().join("written.txt")).unwrap(),
+                b"SEED-PAYLOAD\n"
+            );
+            drop(sb);
+        }
+    }
+
+    /// `InterruptHandle::kill()` cancels an active multi-vCPU guest entry promptly
+    /// and releases its vCPU slots cleanly on drop so the next SMP sandbox boots.
+    #[tokio::test]
+    async fn smp_interrupt_handle_kills_guest_and_next_sandbox_boots_cleanly() {
+        let py_rootfs = env_path(
+            "HLUK_SMP_SYSCALL_ROOTFS",
+            &[
+                "build-elfloader/python-rootfs.cpio",
+                "build-elfloader/python.cpio",
+            ],
+        );
+        let py_sealed = SealedSmpInitrd::from_file(&py_rootfs).unwrap();
+
+        for vcpus in [2u32, 4] {
+            let mut sb = smp_kernel_base()
+                .sealed_smp_initrd(py_sealed.clone())
+                .entry("/usr/local/bin/hl_pydriver")
+                .scratch_mb(256)
+                .vcpus(vcpus)
+                .echo_output(false)
+                .boot()
+                .unwrap();
+            let handle = sb.interrupt_handle();
+            assert!(!handle.dropped());
+
+            let killer_handle = Arc::clone(&handle);
+            let killer = thread::spawn(move || {
+                thread::sleep(Duration::from_millis(50));
+                assert!(killer_handle.kill(), "expected live SMP entry to be killed");
+            });
+
+            let t0 = Instant::now();
+            let err = sb
+                .run(format!(
+                    r#"
+import threading
+def spin():
+    x = 0
+    while True:
+        x = (x + 1) & 0xffffffff
+ts = [threading.Thread(target=spin, daemon=True) for _ in range({vcpus} - 1)]
+for t in ts:
+    t.start()
+spin()
+"#
+                ))
+                .await
+                .expect_err("expected InterruptHandle::kill() to abort running call");
+            killer.join().unwrap();
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "kill() cancellation took too long ({:?}): {err:?}",
+                t0.elapsed()
+            );
+            drop(sb);
+            assert!(handle.dropped());
+        }
+
+        // Verify vCPU slots were cleanly returned by booting a fresh 8-vCPU sandbox.
+        let mut fresh = smp_kernel_base()
+            .sealed_smp_initrd(py_sealed)
+            .entry("/usr/local/bin/hl_pydriver")
+            .scratch_mb(256)
+            .vcpus(8)
+            .echo_output(false)
+            .boot()
+            .unwrap();
+        fresh.run("print('post-kill-8v=ok')").await.unwrap();
+        assert!(fresh.drain_output().contains("post-kill-8v=ok"));
+    }
+
+    /// macOS Apple Silicon HVF refuses Linux x86-64 `PausedMachine` live-move
+    /// operations with `HyperlightError::NotSupported` without poisoning the sandbox.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[tokio::test]
+    async fn hvf_smp_refuses_stopped_machine_live_move() {
+        use hyperlight_unikraft::Error;
+        use hyperlight_unikraft::hyperlight_host::HyperlightError;
+        let c_rootfs = env_path(
+            "HLUK_SMP_C_ROOTFS",
+            &["build-elfloader/c-rootfs.cpio", "build-elfloader/c.cpio"],
+        );
+        let c_bins = env_path("HLUK_SMP_C_BINS", &["build-elfloader/bins/c"]);
+
+        let mut sb = smp_kernel_base()
+            .initrd(&c_rootfs)
+            .scratch_mb(64)
+            .vcpus(2)
+            .mount(Mount::ro(&c_bins, "/mnt/bin"))
+            .echo_output(false)
+            .boot()
+            .unwrap();
+        for err in [
+            sb.pause_kvm_smp().unwrap_err(),
+            sb.move_kvm_smp().unwrap_err(),
+        ] {
+            assert!(
+                matches!(err, Error::Hyperlight(HyperlightError::NotSupported { .. })),
+                "expected NotSupported on HVF SMP, got: {err:?}"
+            );
+        }
+        sb.run("/mnt/bin/hello").await.unwrap();
+        assert!(sb.drain_output().contains("Hello"));
     }
 }

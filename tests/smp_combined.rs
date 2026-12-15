@@ -151,6 +151,10 @@ struct Peer {
 
 impl Peer {
     fn start(seen: Arc<Seen>) -> Peer {
+        Self::start_for(seen, 1)
+    }
+
+    fn start_for(seen: Arc<Seen>, min_ready: usize) -> Peer {
         let sock = UdpSocket::bind(("127.0.0.1", 0)).unwrap();
         sock.set_read_timeout(Some(Duration::from_millis(20)))
             .unwrap();
@@ -161,9 +165,22 @@ impl Peer {
             let start = Instant::now();
             let mut buf = [0u8; 2048];
             let mut waiting: Vec<std::net::SocketAddr> = Vec::new();
+            let mut released = false;
             while !flag.load(Ordering::SeqCst) && start.elapsed() < Duration::from_secs(30) {
-                // Release the guest's workers only once the function ran.
-                if seen.entered.lock().unwrap().is_some() {
+                // Release the guest's workers once the function ran and all
+                // expected AP workers have announced readiness ("R"), so no
+                // early worker enters `meet()`'s spin barrier while a sibling
+                // is still awaiting a host `net_wait` epoch turn.
+                if seen.entered.lock().unwrap().is_some()
+                    && (released || waiting.len() >= min_ready)
+                {
+                    if !released && min_ready > 1 {
+                        // Let the guest's post-`sendto("R")` `net_poll` turn settle
+                        // into `net_wait_async` before releasing all AP workers at
+                        // once so `SocketRequest::Poll` never straddles `send_to("G")`.
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    released = true;
                     for a in waiting.drain(..) {
                         let _ = sock.send_to(b"G", a);
                     }
@@ -384,7 +401,13 @@ fn check_seen(seen: &Seen, out: &str) {
     );
 }
 
-#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
 #[tokio::test]
 async fn async_hostcall_hostfs_hostnet_and_deadline_overlap_over_smp() {
     use hyperlight_unikraft::{NetworkPolicy, SandboxBuilder};
@@ -400,7 +423,7 @@ async fn async_hostcall_hostfs_hostnet_and_deadline_overlap_over_smp() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("gate.bin"), "GATE").unwrap();
         let seen = Arc::new(Seen::default());
-        let peer = Peer::start(seen.clone());
+        let peer = Peer::start_for(seen.clone(), 3);
         let fs = Arc::new(Witnessed {
             root: dir.path().to_owned(),
             seen: seen.clone(),
