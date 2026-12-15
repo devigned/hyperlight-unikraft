@@ -11,7 +11,13 @@
 //!   (`HLUK_CONF_JOBS`, default `4` × `2` vCPUs), emits a structured summary
 //!   table, and asserts zero `FAIL`, `ERROR`, or `TIMEOUT` modules.
 
-#![cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+#![cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
 
 use std::collections::{BTreeSet, HashSet};
 use std::fs::File;
@@ -21,7 +27,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use hyperlight_unikraft::{ListenPorts, NetworkPolicy, SandboxBuilder};
+use hyperlight_unikraft::{ListenPorts, NetworkPolicy, SandboxBuilder, SealedSmpInitrd};
 
 const RUNNER: &str = include_str!("../conformance/python/run_tests.py");
 const KNOWN_FAILURES: &str = include_str!("../conformance/python/known_failures.toml");
@@ -65,10 +71,10 @@ fn kernel_builder() -> SandboxBuilder {
     match std::env::var_os("HLUK_SMP_SYSCALL_KERNEL") {
         Some(kernel) => SandboxBuilder::from_kernel(kernel).smp_cpl0_syscalls(true),
         #[cfg(feature = "smp-embedded-guest")]
-        None => SandboxBuilder::from_embedded_smp_cpl0(),
+        None => SandboxBuilder::from_embedded_smp_elf(),
         #[cfg(not(feature = "smp-embedded-guest"))]
         None => panic!(
-            "HLUK_SMP_SYSCALL_KERNEL must name the SMP CPL0 elfloader \
+            "HLUK_SMP_SYSCALL_KERNEL must name the SMP elfloader \
              (or enable `smp-embedded-guest`)"
         ),
     }
@@ -253,6 +259,7 @@ struct ExecOpts {
 
 async fn execute_one_module(
     rootfs: &Path,
+    sealed_rootfs: Option<&SealedSmpInitrd>,
     module: &str,
     vcpus: u32,
     scratch_mb: usize,
@@ -261,8 +268,13 @@ async fn execute_one_module(
 ) -> ModuleReport {
     let timeout = Duration::from_secs(timeout_secs);
     let t_boot = Instant::now();
-    let mut builder = kernel_builder()
-        .initrd(rootfs)
+    let base = match sealed_rootfs {
+        Some(sealed) => kernel_builder()
+            .sealed_smp_initrd(sealed.clone())
+            .entry("/usr/local/bin/hl_pydriver"),
+        None => kernel_builder().initrd(rootfs),
+    };
+    let mut builder = base
         .scratch_mb(scratch_mb)
         .vcpus(vcpus)
         .smp_timeout(timeout)
@@ -404,6 +416,7 @@ async fn smp_python_conformance_module() {
     let per_test = std::env::var_os("HLUK_CONF_PERTEST").is_some();
     let report = execute_one_module(
         &rootfs,
+        None,
         &module,
         vcpus,
         conformance_scratch_mb(),
@@ -444,10 +457,16 @@ fn smp_python_conformance_all_modules() {
         .unwrap_or(2);
     assert!(vcpus >= 2, "HLUK_SMP_VCPUS must be >= 2, got {vcpus}");
 
+    let default_jobs = {
+        let host_cpus = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        (host_cpus / vcpus as usize).clamp(1, 4)
+    };
     let jobs: usize = std::env::var("HLUK_CONF_JOBS")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(4);
+        .unwrap_or(default_jobs);
     assert!(jobs >= 1, "HLUK_CONF_JOBS must be >= 1");
 
     let timeout_secs = conformance_timeout_secs();
@@ -457,6 +476,7 @@ fn smp_python_conformance_all_modules() {
         .is_none_or(|v| v == "0" || v.is_empty());
 
     let discovered = discover_cpio_test_modules(&rootfs, package_mode());
+    let sealed_rootfs = SealedSmpInitrd::from_file(&rootfs).expect("seal HLUK_CONF_ROOTFS");
     assert!(
         !discovered.is_empty(),
         "no CPython test modules discovered in {}",
@@ -517,6 +537,7 @@ fn smp_python_conformance_all_modules() {
     std::thread::scope(|scope| {
         for _ in 0..worker_count {
             let rootfs = &rootfs;
+            let sealed_rootfs = &sealed_rootfs;
             let runnable = &runnable;
             let next_idx = &next_idx;
             let reports = &reports;
@@ -533,6 +554,7 @@ fn smp_python_conformance_all_modules() {
                     let module = &runnable[idx];
                     let report = rt.block_on(execute_one_module(
                         rootfs,
+                        Some(sealed_rootfs),
                         module,
                         vcpus,
                         scratch_mb,
