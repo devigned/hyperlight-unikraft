@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-//! Multi-vCPU boot and runtime tests on Linux x86-64 KVM and macOS Apple Silicon HVF.
+//! Multi-vCPU boot and runtime tests on Linux x86-64 (KVM and MSHV), Windows
+//! x86-64 WHP, and macOS Apple Silicon HVF.
 //!
 //! Needs the `smp` feature, a Hyperlight carrying the SMP host API and a
 //! matching SMP-capable native kernel (`HLUK_SMP_KERNEL`, optionally pinned by
@@ -12,6 +13,7 @@
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
@@ -23,20 +25,17 @@ fn kernel() -> std::path::PathBuf {
         .expect("HLUK_SMP_KERNEL must name the paired SMP native kernel");
     let p = std::path::PathBuf::from(p);
     if let Ok(want) = std::env::var("HLUK_SMP_KERNEL_SHA256") {
-        let out = if cfg!(target_os = "macos") {
-            std::process::Command::new("shasum")
-                .args(["-a", "256"])
-                .arg(&p)
-                .output()
-                .unwrap()
-        } else {
-            std::process::Command::new("sha256sum")
-                .arg(&p)
-                .output()
-                .unwrap()
-        };
-        let got = String::from_utf8_lossy(&out.stdout);
-        assert!(got.starts_with(&want), "kernel digest mismatch: {got}");
+        use sha2::{Digest, Sha256};
+        let bytes = std::fs::read(&p).unwrap();
+        let got: String = Sha256::digest(&bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let want = want.trim().to_ascii_lowercase();
+        assert!(
+            got.starts_with(&want),
+            "kernel digest mismatch: got {got}, want {want}"
+        );
     }
     p
 }
@@ -324,10 +323,10 @@ async fn smp_linux_elf_python_smoke() {
         delta.virtq_notify_exits >= 1 && delta.vm_exits >= 1 && delta.halt_exits >= 1,
         "unexpected SMP exit delta: {delta:?}"
     );
-    #[cfg(target_os = "linux")]
+    #[cfg(target_arch = "x86_64")]
     assert!(
         delta.host_calls >= 1,
-        "unexpected KVM SMP host_calls delta: {delta:?}"
+        "unexpected x86-64 SMP host_calls delta: {delta:?}"
     );
     let out = sb.drain_output();
     assert!(out.contains("hluk-smp-42 3."), "{out}");
@@ -2073,13 +2072,21 @@ spin()
         assert!(fresh.drain_output().contains("post-kill-8v=ok"));
     }
 
-    /// macOS Apple Silicon HVF refuses Linux x86-64 `PausedMachine` live-move
-    /// operations with `HyperlightError::NotSupported` without poisoning the sandbox.
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    /// Non-KVM SMP backends (Linux MSHV, Windows WHP, and macOS Apple Silicon
+    /// HVF) refuse Linux x86-64 KVM `PausedMachine` live-move operations with
+    /// `HyperlightError::NotSupported` without poisoning the sandbox.
     #[tokio::test]
-    async fn hvf_smp_refuses_stopped_machine_live_move() {
+    async fn non_kvm_smp_refuses_stopped_machine_live_move() {
         use hyperlight_unikraft::Error;
         use hyperlight_unikraft::hyperlight_host::HyperlightError;
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        if !Path::new("/dev/mshv").exists() && Path::new("/dev/kvm").exists() {
+            // Active backend is Linux x86-64 KVM, where stopped-machine live
+            // move is supported and exercised by `stopped_machine_litmus`.
+            return;
+        }
+
         let c_rootfs = env_path(
             "HLUK_SMP_C_ROOTFS",
             &["build-elfloader/c-rootfs.cpio", "build-elfloader/c.cpio"],
@@ -2100,7 +2107,7 @@ spin()
         ] {
             assert!(
                 matches!(err, Error::Hyperlight(HyperlightError::NotSupported { .. })),
-                "expected NotSupported on HVF SMP, got: {err:?}"
+                "expected NotSupported on non-KVM SMP backend, got: {err:?}"
             );
         }
         sb.run("/mnt/bin/hello").await.unwrap();

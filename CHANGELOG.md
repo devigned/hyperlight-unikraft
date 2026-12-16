@@ -6,17 +6,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Added
 
-- Multi-vCPU execution (`2..=8` vCPUs) on Linux x86-64 KVM and macOS Apple
-  Silicon `Hypervisor.framework` behind the `smp` and `smp-embedded-guest`
-  features (`SandboxBuilder::vcpus`, `SandboxBuilder::smp_cpl0_syscalls`,
+- Multi-vCPU execution (`2..=8` vCPUs) on Linux x86-64 (KVM by default, plus
+  MSHV under `--features mshv`), Windows x86-64 WHP, and macOS Apple Silicon
+  `Hypervisor.framework` behind the `smp` and `smp-embedded-guest` features
+  (`SandboxBuilder::vcpus`, `SandboxBuilder::smp_cpl0_syscalls`,
   `SandboxBuilder::from_embedded_smp_elf` / `from_embedded_smp_cpl0`,
   `SandboxBuilder::sealed_smp_initrd` / `SealedSmpInitrd`,
   `SandboxBuilder::smp_timeout`, `AppSandbox::smp_exit_stats` /
-  `kvm_smp_exit_stats` / `hvf_smp_exit_stats`, `hluk run --cpus`, `run.cpus` in
-  `hluk.toml`, and `hluk run --smp-elf` / `--smp-cpl0`), with stream-sealed
-  read-only CPIO initrd windows up to 268,435,456 bytes (256 MiB), concurrent AP
-  `fs_*` and `net_*` host calls, and explicit 1-to-N snapshot refusal
-  (`Error::Vcpus`; see [`docs/smp.md`](docs/smp.md)).
+  `kvm_smp_exit_stats` / `mshv_smp_exit_stats` / `whp_smp_exit_stats` /
+  `hvf_smp_exit_stats`, `hluk run --cpus`, `run.cpus` in `hluk.toml`, and
+  `hluk run --smp-elf` / `--smp-cpl0`), with stream-sealed read-only CPIO initrd
+  windows up to 268,435,456 bytes (256 MiB), concurrent AP `fs_*` and `net_*`
+  host calls, and explicit 1-to-N snapshot refusal (`Error::Vcpus`; see
+  [`docs/smp.md`](docs/smp.md)).
 - Linear 1-to-1 stopped-machine live move (`PausedMachine`,
   `AppSandbox::pause_kvm_smp`, `AppSandbox::resume_paused_kvm_smp`,
   `AppSandbox::move_kvm_smp`, `SandboxBuilder::restore_paused_kvm_smp`, and
@@ -24,23 +26,30 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   split-irqchip SMP sandboxes (`enable_apicv=N`), gated by external-resource
   quiescence across `HostFs`, `SocketTable`, and pending async host calls, and
   supporting in-place recovery of sandboxes cancelled by
-  `InterruptHandle::kill()`.
+  `InterruptHandle::kill()` (non-KVM SMP backends return
+  `HyperlightError::NotSupported`).
 - `StdinCanceller` (`AppSandbox::stdin_canceller`), ending in-progress Unix
   `ReadStdin` waits in 50 ms poll slices (and on `AppSandbox` drop) so host
   cancellation does not leave a vCPU blocked on standard input.
 - Opt-in `crashdump` and `gdb` Cargo features across single-vCPU and `2..=8`
-  vCPU sandboxes on Linux x86-64 KVM and macOS Apple Silicon HVF:
-  `SandboxBuilder::guest_core_dump`, `AppSandbox::generate_crashdump`,
-  `AppSandbox::generate_crashdump_to_dir`, and `hluk run --core-dump` /
-  `--crashdump-dir <DIR>` for multi-vCPU ELF64 `ET_CORE` dumps, plus
-  `SandboxBuilder::guest_debug_port` and `hluk run --gdb <PORT>` (in debug
-  builds) for multi-thread all-stop GDB Remote Serial Protocol debugging.
+  vCPU sandboxes on Linux x86-64 (KVM and MSHV), Windows x86-64 WHP, and macOS
+  Apple Silicon HVF: `SandboxBuilder::guest_core_dump`,
+  `AppSandbox::generate_crashdump`, `AppSandbox::generate_crashdump_to_dir`, and
+  `hluk run --core-dump` / `--crashdump-dir <DIR>` for multi-vCPU ELF64
+  `ET_CORE` dumps, plus `SandboxBuilder::guest_debug_port` and
+  `hluk run --gdb <PORT>` (in debug builds) for multi-thread all-stop GDB Remote
+  Serial Protocol debugging.
 
 ### Changed
 
 - Migrated host/guest wire codecs and embedded kernels to Hyperlight ABI 14;
   snapshots saved by v0.22.0 and earlier releases are refused and must be saved
   again.
+- Cold-boot rootfs inspection now buffers CPIO header scans (256 KiB read-ahead
+  with in-buffer `seek_relative`, early driver stop when `scratch_mb` is set,
+  and an 8-slot stat-validated cache for archives >= 64 KiB), paired with
+  Hyperlight's lazy on-demand WHP surrogate pool (`0` initial, up to `512` max)
+  and SLAT range pre-population on Windows.
 
 ## [v0.22.0]
 

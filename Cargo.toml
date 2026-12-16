@@ -43,11 +43,12 @@ cpio = ["dep:tar"]
 # through; not a stable API.
 fuzzing = []
 # Multi-vCPU execution (`SandboxBuilder::vcpus`, `--cpus`, concurrent `fs_*`
-# and `net_*` handlers, and Linux x86-64 stopped-machine live move) on Linux
-# x86-64 KVM and macOS Apple Silicon HVF.
+# and `net_*` handlers, and Linux x86-64 KVM stopped-machine live move) on
+# Linux x86-64 (KVM and `--features mshv`), Windows x86-64 WHP, and macOS
+# Apple Silicon HVF.
 smp = []
 # `hluk run --smp-cpl0` / `--smp-elf`: embeds the pinned SMP guest ELF
-# (`HLUK_SMP_CPL0_ELF` on Linux x86-64; `HLUK_SMP_ARM64_ELF` or
+# (`HLUK_SMP_CPL0_ELF` on Linux/Windows x86-64; `HLUK_SMP_ARM64_ELF` or
 # `HLUK_SMP_CPL0_ELF` on macOS Apple Silicon), verified by SHA-256 and size in
 # `build.rs` (see `docs/smp.md`).  Off in default builds; `smp` alone requires
 # no external build input.
@@ -62,7 +63,7 @@ gdb = ["hyperlight-host/gdb"]
 
 [dependencies]
 anyhow = "1"
-hyperlight-common = { git = "https://github.com/devigned/hyperlight.git", rev = "78beef9ea63000f0c25130c52161577ab73f8f20" }
+hyperlight-common = { git = "https://github.com/devigned/hyperlight.git", rev = "f4bcb607e5a6f6f16146c721b1b7d36f2e339919" }
 serde_json = "1"
 thiserror = "2"
 tracing = "0.1"
@@ -114,13 +115,13 @@ sha2 = { version = "0.11", optional = true }
 #   Windows — WHP, compiled in unconditionally for the target (no feature).
 #   macOS   — Hypervisor.framework via the default `hvf` feature.
 [target.'cfg(target_os = "linux")'.dependencies]
-hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "78beef9ea63000f0c25130c52161577ab73f8f20", default-features = false, features = ["kvm", "build-metadata"] }
+hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "f4bcb607e5a6f6f16146c721b1b7d36f2e339919", default-features = false, features = ["kvm", "build-metadata"] }
 rustix = { version = "1", features = ["time"] }
 
 # Non-Linux keeps hyperlight's defaults: HVF (macOS) is on, WHP (Windows) is
 # unconditional, and the Linux-only kvm/mshv3 features are inert here.
 [target.'cfg(not(target_os = "linux"))'.dependencies]
-hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "78beef9ea63000f0c25130c52161577ab73f8f20" }
+hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "f4bcb607e5a6f6f16146c721b1b7d36f2e339919" }
 
 [target.'cfg(windows)'.dependencies]
 # Private working set for the bench RSS line (already in the tree via clap).
@@ -131,6 +132,7 @@ loom = "0.7"
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
+sha2 = "0.11"
 tempfile = "3"
 # To read the guest kernel's messages, Hyperlight's guest log, in tests.
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }

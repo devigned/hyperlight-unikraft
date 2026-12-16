@@ -1326,8 +1326,9 @@ async fn cli_main(cli: Cli) -> CliResult<()> {
             .init();
     }
 
-    // One guest at a time, so skip Hyperlight's 512 pre-spawned helper
-    // processes on Windows; `bench parallel` needs one per VM.
+    // One guest at a time, so map WHP memory directly in-process without a
+    // surrogate helper on Windows; `bench parallel` caps the lazy pool at
+    // one surrogate per VM.
     #[cfg(windows)]
     hyperlight_unikraft::configure_surrogates(match &cli.command {
         Command::Bench(BenchCommand::Parallel(args)) => args.vms,
