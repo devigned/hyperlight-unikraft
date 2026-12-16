@@ -3,7 +3,8 @@
 
 //! Live integration tests for 1-vCPU and multi-vCPU ELF64 `ET_CORE` crash dumps
 //! (`crashdump`) and multi-thread all-stop GDB Remote Serial Protocol debugging
-//! (`gdb`) across Linux x86-64 KVM and macOS Apple Silicon HVF.
+//! (`gdb`) across Linux x86-64 (KVM and MSHV), Windows x86-64 WHP, and macOS
+//! Apple Silicon HVF.
 
 #[cfg(any(
     all(
@@ -16,14 +17,13 @@
         debug_assertions,
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     )
 ))]
 mod support {
     use std::path::{Path, PathBuf};
-
-    use hyperlight_unikraft::SandboxBuilder;
 
     pub fn env_path(name: &str, fallback_rels: &[&str]) -> PathBuf {
         if let Some(p) = std::env::var_os(name) {
@@ -43,10 +43,12 @@ mod support {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
-    pub fn smp_kernel_base() -> SandboxBuilder {
+    pub fn smp_kernel_base() -> hyperlight_unikraft::SandboxBuilder {
+        use hyperlight_unikraft::SandboxBuilder;
         match std::env::var_os("HLUK_SMP_SYSCALL_KERNEL") {
             Some(kernel) => SandboxBuilder::from_kernel(kernel).smp_cpl0_syscalls(true),
             #[cfg(feature = "smp-embedded-guest")]
@@ -237,8 +239,6 @@ mod support {
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 mod crashdump_tests {
-    use std::collections::HashSet;
-
     use hyperlight_unikraft::{Mount, SandboxBuilder};
 
     use super::support::{env_path, parse_core_in_dir};
@@ -294,11 +294,14 @@ mod crashdump_tests {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
     #[tokio::test]
     async fn smp_generate_crashdump_to_dir_writes_multi_vcpu_et_core() {
+        use std::collections::HashSet;
+
         use super::support::smp_kernel_base;
 
         let py_rootfs = env_path(
@@ -364,6 +367,7 @@ mod crashdump_tests {
     debug_assertions,
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
@@ -533,8 +537,20 @@ mod gdb_tests {
     }
 
     fn alloc_debug_port() -> u16 {
-        let listener = TcpListener::bind("localhost:0").unwrap();
-        listener.local_addr().unwrap().port()
+        // Probe both IPv4 and IPv6 loopback so `localhost:port` avoids Windows
+        // WinNAT / Hyper-V IPv4 excluded-port ranges when dual-stack resolves `[::1]` first.
+        for _ in 0..16 {
+            let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = v4.local_addr().unwrap().port();
+            if TcpListener::bind(("[::1]", port)).is_ok() {
+                return port;
+            }
+        }
+        TcpListener::bind("localhost:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
     }
 
     /// Entry of `hyperlight_dispatch_inner` in the pinned SMP `elfloader`

@@ -80,7 +80,7 @@ impl Drop for CountGuard {
 #[allow(dead_code)]
 enum OpenHandle {
     File(CapFile, CountGuard),
-    Dir(CapReadDir, CountGuard),
+    Dir(Box<CapReadDir>, CountGuard),
 }
 
 #[cfg_attr(not(all(test, not(loom))), allow(dead_code))]
@@ -188,7 +188,7 @@ impl HostFs {
             return Err(errno::EOPNOTSUPP);
         };
         let (read_dir, guard) = dir.open_dir_handle(path).map_err(|e| errno::from_io(&e))?;
-        self.insert_handle(OpenHandle::Dir(read_dir, guard))
+        self.insert_handle(OpenHandle::Dir(Box::new(read_dir), guard))
     }
 
     /// Close a previously opened guest file or directory handle.

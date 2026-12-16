@@ -2,10 +2,11 @@
 // Copyright 2026 The Hyperlight Authors.
 
 // The SMP guest ELFs a `smp-embedded-guest` build embeds:
-// - Linux x86-64: the stripped unified CPL0 elfloader (`487e47d4…`, 1,007,320 bytes).
+// - Linux and Windows x86-64: the stripped unified CPL0 elfloader
+//   (`487e47d4…`, 1,007,320 bytes).
 // - macOS aarch64: the debug-stripped arm64 SMP elfloader (`f208243c…`, 1,183,768 bytes).
 // Shared by build.rs, which verifies the build input, and the library, which
-// names the Linux x86-64 stopped-move profile.
+// names the Linux x86-64 KVM stopped-move profile.
 pub const SMP_CPL0_ELF_SHA256: &str =
     "487e47d4e14b45940ec30ad806bdbd016e13c34e082be445789ab3d387e8abb4";
 pub const SMP_CPL0_ELF_SIZE: usize = 1_007_320;

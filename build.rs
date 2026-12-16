@@ -35,8 +35,9 @@ const TEMPLATES: &str = "templates";
 
 // The SMP guest ELF a `smp-embedded-guest` build embeds for `--smp-cpl0` /
 // `--smp-elf`: the pinned SMP elfloader for the target architecture, verified
-// by SHA-256 and size (`HLUK_SMP_CPL0_ELF` on Linux x86-64; `HLUK_SMP_ARM64_ELF`
-// or `HLUK_SMP_CPL0_ELF` on macOS aarch64); see docs/smp.md.
+// by SHA-256 and size (`HLUK_SMP_CPL0_ELF` on Linux/Windows x86-64;
+// `HLUK_SMP_ARM64_ELF` or `HLUK_SMP_CPL0_ELF` on macOS aarch64); see
+// docs/smp.md.
 include!("src/smp_guest_pin.rs");
 
 /// Copy the target's SMP guest to `$OUT_DIR/smp-cpl0.elf` once its digest and
@@ -90,7 +91,7 @@ fn main() {
         let os = std::env::var("CARGO_CFG_TARGET_OS");
         let arch = std::env::var("CARGO_CFG_TARGET_ARCH");
         match (os.as_deref(), arch.as_deref()) {
-            (Ok("linux"), Ok("x86_64")) => embed_smp_guest_elf(false),
+            (Ok("linux" | "windows"), Ok("x86_64")) => embed_smp_guest_elf(false),
             (Ok("macos"), Ok("aarch64")) => embed_smp_guest_elf(true),
             _ => {}
         }

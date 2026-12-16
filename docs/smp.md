@@ -1,7 +1,8 @@
 # Multi-vCPU Execution and Stopped-Machine Live Move (`smp`)
 
 `SandboxBuilder::vcpus(n)`, `hluk run --cpus N`, and the manifest's `run.cpus`
-field configure multi-vCPU execution on Linux x86-64 KVM and macOS Apple Silicon
+field configure multi-vCPU execution on Linux x86-64 (KVM by default, plus MSHV
+under `--features mshv`), Windows x86-64 WHP, and macOS Apple Silicon
 `Hypervisor.framework` (`2..=8` vCPUs; default `1`).  Requests that cannot be
 satisfied fail with `Error::Vcpus` before boot; `hluk` never falls back silently
 to one vCPU.
@@ -12,12 +13,16 @@ to one vCPU.
   `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::sealed_smp_initrd` /
   `SealedSmpInitrd`, `SandboxBuilder::smp_timeout`), the two fixed read-only
   initrd windows, concurrent `fs_*` and `net_*` host-function registration,
-  platform exit telemetry (`AppSandbox::smp_exit_stats`), and Linux x86-64
+  platform exit telemetry (`AppSandbox::smp_exit_stats`), and Linux x86-64 KVM
   1-to-1 stopped-machine live move (`PausedMachine`).  Requires no external
   build-time inputs.
+- `mshv`: enables the Microsoft Hypervisor (`/dev/mshv`) backend on Linux in
+  addition to KVM; when combined with `smp`, `SealedSmpInitrd`, fresh-boot SMP,
+  and `AppSandbox::smp_exit_stats` dispatch at runtime between `/dev/mshv` and
+  `/dev/kvm`.
 - `smp-embedded-guest` (implies `smp`): embeds one verified SMP `elfloader` at
   build time, checked in `build.rs` against its pinned SHA-256 and byte length:
-  - **Linux x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
+  - **Linux and Windows x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
     (`487e47d4e14b45940ec30ad806bdbd016e13c34e082be445789ab3d387e8abb4`),
     `SMP_CPL0_ELF_SIZE` (`1,007,320` bytes).
   - **macOS Apple Silicon (`HLUK_SMP_ARM64_ELF`, or `HLUK_SMP_CPL0_ELF`):**
@@ -26,11 +31,19 @@ to one vCPU.
     `SMP_ARM64_ELF_SIZE` (`1,183,768` bytes).
 
 ```sh
-# Linux x86-64:
+# Linux x86-64 (KVM):
 HLUK_SMP_CPL0_ELF=/path/to/elfloader_hyperlight-x86_64 \
   cargo build --release --features smp-embedded-guest
 
-# macOS Apple Silicon:
+# Linux x86-64 (MSHV + KVM):
+HLUK_SMP_CPL0_ELF=/path/to/elfloader_hyperlight-x86_64 \
+  cargo build --release --features mshv,smp-embedded-guest
+
+# Windows x86-64 (WHP, PowerShell):
+$env:HLUK_SMP_CPL0_ELF = "C:\path\to\elfloader_hyperlight-x86_64"
+cargo build --release --features smp-embedded-guest
+
+# macOS Apple Silicon (HVF):
 HLUK_SMP_ARM64_ELF=/path/to/elfloader_hyperlight-arm64 \
   cargo build --release --features smp-embedded-guest
 ```
@@ -57,10 +70,13 @@ Two guest boot modes exist at `2..=8` vCPUs:
 - **Read-only initrd windows and `SealedSmpInitrd`:** On SMP boot (and Linux
   x86-64 `restore_paused_kvm_smp`), `.initrd(path)` stream-seals a regular,
   non-empty CPIO archive (up to `268,435,456` bytes, `0x1000_0000`, `256 MiB`)
-  into an immutable host backing (`SealedKvmSmpInitrd` `memfd` on Linux;
-  `SealedHvfSmpInitrd` read-only `mmap` padded to 16 KiB Stage-2 alignment on
-  macOS) without buffering the whole archive on the host heap, and maps it
-  read-only into one of two fixed guest physical windows:
+  into an immutable host backing (`SealedKvmSmpInitrd` unlinked `memfd` on Linux
+  KVM; `SealedMshvSmpInitrd` host-pinnable `ReadonlySharedMemory` mapped
+  read-only/NX in Stage-2 SLAT on Linux MSHV; `SealedWhpSmpInitrd` read-only
+  section on Windows WHP; `SealedHvfSmpInitrd` read-only `mmap` padded to
+  16 KiB Stage-2 alignment on macOS HVF) without buffering the whole archive on
+  the host heap, and maps it read-only into one of two fixed guest physical
+  windows:
   - `1..=17,547,264` bytes (`0x10BC000`) -> `0xFEF0_0000`
   - `17,547,265..=268,435,456` bytes (`0x1000_0000`) -> `0x1_0000_0000`
   Embedders booting multiple sandboxes from one archive can seal it once
@@ -85,23 +101,27 @@ Two guest boot modes exist at `2..=8` vCPUs:
 
 ## Concurrent Host I/O, Epoch Scheduling, and Exit Telemetry
 
-- **BSP ownership, dormant APs, and IPI coalescing:** On Linux x86-64 KVM,
-  BSP 0 runs inline on the caller thread; on macOS Apple Silicon HVF, the caller
-  thread synchronously drives BSP 0 on its dedicated persistent owner thread
-  (`hl-hvf-bsp-0`) so `AppSandbox` remains `Send` while keeping
-  `hv_vcpu_create`, `hv_vcpu_run`, and `hv_vcpu_destroy` pinned to each vCPU's
-  owning OS thread within the host process's Stage-2 `MAX_CPUS` reservation.
+- **BSP ownership, dormant APs, and IPI coalescing:** On Linux x86-64 (KVM and
+  MSHV) and Windows x86-64 WHP, BSP 0 runs inline on the caller thread; on macOS
+  Apple Silicon HVF, the caller thread synchronously drives BSP 0 on its
+  dedicated persistent owner thread (`hl-hvf-bsp-0`) so `AppSandbox` remains
+  `Send` while keeping `hv_vcpu_create`, `hv_vcpu_run`, and `hv_vcpu_destroy`
+  pinned to each vCPU's owning OS thread within the host process's Stage-2
+  `MAX_CPUS` reservation.
   APs `1..vcpus` run on a persistent worker pool, and untimed-parked APs with
   empty run queues and no pending wake remain dormant across host `Step` epochs
   without thread switches or VM entries; Unikraft places new unpinned threads on
   the least-loaded vCPU and steals runnable off-stack unpinned work across idle
   peers while pinning BSP-only transport paths (`UK_THREADF_PINNED`).
   Cross-vCPU wakes and reschedules coalesce under per-target masks (`SendIpi` +
-  `KVM_SIGNAL_MSI` on KVM; host-routed software SGI mailbox + `hv_vcpus_exit` /
-  `VI` injection on HVF, with hardware `TLBI ... ISH` shootdowns on arm64).
-- **`AppSandbox::smp_exit_stats` (`kvm_smp_exit_stats` / `hvf_smp_exit_stats`):**
-  Under `smp`, `AppSandbox::smp_exit_stats(&self) -> Result<KvmSmpExitStats>`
-  returns cumulative host-call, per-action VM exit, IPI/SGI, coalesced-wake, and
+  `KVM_SIGNAL_MSI` on KVM, `MSHV_REQUEST_INTERRUPT` on MSHV, or
+  `WHvRequestInterrupt` on WHP; host-routed software SGI mailbox +
+  `hv_vcpus_exit` / `VI` injection on HVF, with hardware `TLBI ... ISH`
+  shootdowns on arm64).
+- **`AppSandbox::smp_exit_stats` (`kvm_smp_exit_stats` / `mshv_smp_exit_stats` /
+  `whp_smp_exit_stats` / `hvf_smp_exit_stats`):** Under `smp`,
+  `AppSandbox::smp_exit_stats(&self) -> Result<KvmSmpExitStats>` returns
+  cumulative host-call, per-action VM exit, IPI/SGI, coalesced-wake, and
   dormant-AP epoch counters (`Sub` yields interval deltas).
 - **`hostnet`:** `SocketTable` uses an `RwLock` over the descriptor map and a
   per-socket `Mutex<Socket>`, so operations on distinct sockets proceed
@@ -130,11 +150,11 @@ Two guest boot modes exist at `2..=8` vCPUs:
 
 `PausedMachine` moves one stopped Linux x86-64 KVM split-irqchip SMP machine to
 one fresh KVM VM at identical guest physical addresses without advancing
-`snapshot_generation` or running guest `hl_resume()`.  Apple
-`Hypervisor.framework` permits only one `hv_vm` per host process, so macOS Apple
-Silicon HVF supports fresh-boot SMP execution (`2..=8` vCPUs) and returns
-`HyperlightError::NotSupported` on `pause_kvm_smp`, `resume_paused_kvm_smp`,
-`move_kvm_smp`, and `restore_paused_kvm_smp`.
+`snapshot_generation` or running guest `hl_resume()`.  Linux MSHV, Windows WHP,
+and macOS Apple Silicon HVF support fresh-boot SMP execution (`2..=8` vCPUs) and
+return `HyperlightError::NotSupported` on `pause_kvm_smp`,
+`resume_paused_kvm_smp`, `move_kvm_smp`, and `restore_paused_kvm_smp` without
+poisoning the sandbox.
 
 On Linux x86-64 KVM, `PausedMachine` is a linear, single-use token (`!Clone`):
 
@@ -156,8 +176,8 @@ Requirements and boundaries:
 
 - **Host backend:** Linux x86-64 KVM split-irqchip with `enable_apicv=N` and a
   calibrated guest TSC (`CPUID.15H`, `0x40000010`, or `GetTscHz`).  Other
-  platforms (including macOS HVF) and APICv-enabled hosts return
-  `HyperlightError::NotSupported`.
+  platforms (including Linux MSHV, Windows WHP, and macOS HVF) and APICv-enabled
+  hosts return `HyperlightError::NotSupported`.
 - **Approved guest profile:** CPL0 syscall guests require an approved
   `StoppedMoveGuestProfile` (`SMP_CPL0_STOPPED_MOVE_PROFILE` by default,
   overridable via `SandboxBuilder::stopped_move_profile` or
@@ -174,9 +194,9 @@ Requirements and boundaries:
 - **1-to-N clone snapshots refused:** `snapshot`, `snapshot_with_scratch_mb`,
   `snapshot_to`, `restore`, `restore_from`, `from_snapshot` with `.vcpus(n > 1)`,
   `hluk snapshot save --cpus N`, and `hluk run --warm --cpus N` all fail with
-  `Error::Vcpus` on both Linux x86-64 and macOS Apple Silicon.  Cloning one
-  image into multiple instances requires CSPRNG reseeding via `hl_resume()`,
-  which 1-to-1 `PausedMachine` intentionally omits.
+  `Error::Vcpus` across all SMP platforms.  Cloning one image into multiple
+  instances requires CSPRNG reseeding via `hl_resume()`, which 1-to-1
+  `PausedMachine` intentionally omits.
 
 ## ELF Crash Dumps (`crashdump`) and Multi-Thread GDB Stub (`gdb`)
 
@@ -226,7 +246,7 @@ HLUK_SMP_SYSCALL_ROOTFS=/path/to/python-rootfs.cpio \
   cargo test --release --locked --features smp-embedded-guest \
     --test smp stopped_machine_litmus -- --test-threads=1
 
-# Parallel CPython 3.12 SMP conformance sweep (Linux KVM or macOS HVF):
+# Parallel CPython 3.12 SMP conformance sweep (Linux KVM/MSHV, Windows WHP, or macOS HVF):
 HLUK_SMP_CPL0_ELF=/path/to/elfloader \
 HLUK_CONF_ROOTFS=build-elfloader/python-conformance.cpio \
   cargo test --release --locked --features smp-embedded-guest \

@@ -44,18 +44,183 @@ use hyperlight_host::{
 pub use hyperlight_host::SealedHvfSmpInitrd;
 #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
 pub use hyperlight_host::SealedKvmSmpInitrd;
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub use hyperlight_host::SealedMshvSmpInitrd;
+#[cfg(all(feature = "smp", target_os = "windows", target_arch = "x86_64"))]
+pub use hyperlight_host::SealedWhpSmpInitrd;
 /// Host-sealed SMP initrd handle for this target's SMP backend
-/// (`SealedKvmSmpInitrd` on Linux x86-64; `SealedHvfSmpInitrd` on macOS Apple Silicon).
-#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+/// (`SealedKvmSmpInitrd` on default Linux x86-64 builds; runtime MSHV/KVM
+/// wrapper under `--features mshv`; `SealedWhpSmpInitrd` on Windows x86-64;
+/// `SealedHvfSmpInitrd` on macOS Apple Silicon).
+#[cfg(all(
+    feature = "smp",
+    not(feature = "mshv"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
 pub type SealedSmpInitrd = SealedKvmSmpInitrd;
 /// Host-sealed SMP initrd handle for this target's SMP backend
-/// (`SealedKvmSmpInitrd` on Linux x86-64; `SealedHvfSmpInitrd` on macOS Apple Silicon).
+/// (`SealedWhpSmpInitrd` on Windows x86-64).
+#[cfg(all(feature = "smp", target_os = "windows", target_arch = "x86_64"))]
+pub type SealedSmpInitrd = SealedWhpSmpInitrd;
+/// Host-sealed SMP initrd handle for this target's SMP backend
+/// (`SealedHvfSmpInitrd` on macOS Apple Silicon).
 #[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
 pub type SealedSmpInitrd = SealedHvfSmpInitrd;
 pub use hyperlight_host::{
     FrozenContinuation, HostFunctions, KvmSmpExitStats, StoppedMoveGuestProfile,
     sandbox::snapshot::Snapshot,
 };
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn linux_mshv_active() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/mshv")
+            .is_ok()
+            || (Path::new("/dev/mshv").exists() && !Path::new("/dev/kvm").exists())
+    })
+}
+
+/// Host-sealed SMP initrd handle for Linux x86-64 builds with `mshv` enabled,
+/// dispatching at runtime between [`SealedMshvSmpInitrd`] (`/dev/mshv`) and
+/// [`SealedKvmSmpInitrd`] (`/dev/kvm`).
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[derive(Clone, Debug)]
+pub enum SealedSmpInitrd {
+    /// Sealed archive for `/dev/mshv`.
+    Mshv(SealedMshvSmpInitrd),
+    /// Sealed archive for `/dev/kvm`.
+    Kvm(SealedKvmSmpInitrd),
+}
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+const _: () = {
+    fn assert_traits<T: Clone + Send + Sync + std::fmt::Debug>() {}
+    let _ = assert_traits::<SealedSmpInitrd>;
+};
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl SealedSmpInitrd {
+    /// Seal `bytes` once into an immutable page-padded backing and cache its SHA-256 digest.
+    pub fn new(bytes: &[u8]) -> hyperlight_host::Result<Self> {
+        if linux_mshv_active() {
+            SealedMshvSmpInitrd::new(bytes).map(Self::Mshv)
+        } else {
+            SealedKvmSmpInitrd::new(bytes).map(Self::Kvm)
+        }
+    }
+
+    /// Stream `path` into an immutable page-padded backing without buffering the archive on the heap.
+    pub fn from_file(path: impl AsRef<Path>) -> hyperlight_host::Result<Self> {
+        if linux_mshv_active() {
+            SealedMshvSmpInitrd::from_file(path).map(Self::Mshv)
+        } else {
+            SealedKvmSmpInitrd::from_file(path).map(Self::Kvm)
+        }
+    }
+
+    /// Unpadded archive byte length supplied by the caller.
+    pub const fn orig_len(&self) -> usize {
+        match self {
+            Self::Mshv(s) => s.orig_len(),
+            Self::Kvm(s) => s.orig_len(),
+        }
+    }
+
+    /// Page-aligned mapping byte length exposed to the guest.
+    pub fn padded_len(&self) -> usize {
+        match self {
+            Self::Mshv(s) => s.padded_len(),
+            Self::Kvm(s) => s.padded_len(),
+        }
+    }
+
+    /// SHA-256 digest of the zero-padded `padded_len` bytes.
+    pub const fn padded_sha256(&self) -> [u8; 32] {
+        match self {
+            Self::Mshv(s) => s.padded_sha256(),
+            Self::Kvm(s) => s.padded_sha256(),
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl From<SealedMshvSmpInitrd> for SealedSmpInitrd {
+    fn from(initrd: SealedMshvSmpInitrd) -> Self {
+        Self::Mshv(initrd)
+    }
+}
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl From<SealedKvmSmpInitrd> for SealedSmpInitrd {
+    fn from(initrd: SealedKvmSmpInitrd) -> Self {
+        Self::Kvm(initrd)
+    }
+}
+
+fn kvm_stopped_move_supported() -> bool {
+    #[cfg(all(
+        feature = "smp",
+        feature = "mshv",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        !linux_mshv_active()
+    }
+    #[cfg(all(
+        feature = "smp",
+        not(feature = "mshv"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        true
+    }
+    #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
 
 use tracing::{debug, info};
 
@@ -353,12 +518,13 @@ static KERNEL: &[u8] = include_bytes!("../kernel/elfloader_hyperlight-x86_64");
 
 /// The SMP guest `--smp-cpl0` / `--smp-elf` boots, embedded by `build.rs`
 /// from a local input checked against the target's pinned SHA-256 and size
-/// ([`SMP_CPL0_ELF_SHA256`] on Linux x86-64; [`SMP_ARM64_ELF_SHA256`] on macOS
-/// Apple Silicon).
+/// ([`SMP_CPL0_ELF_SHA256`] on Linux/Windows x86-64; [`SMP_ARM64_ELF_SHA256`]
+/// on macOS Apple Silicon).
 #[cfg(all(
     feature = "smp-embedded-guest",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
@@ -779,6 +945,7 @@ const SMP_INITRD_MAX: u64 = 0x1000_0000;
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     )),
@@ -850,14 +1017,17 @@ fn validate_sealed_smp_initrd(
 }
 
 /// Stream-seal an SMP guest's initrd file into an immutable host backing
-/// (`memfd` on Linux x86-64; anonymous `mmap` on macOS Apple Silicon) without
-/// buffering the whole archive on the host heap: an archive that does not fit
-/// `1..=max` or is not a regular file is an error, never truncated, and one
-/// whose size changes before or during sealing is refused.
+/// (unlinked `memfd` on Linux KVM; host-pinnable `ReadonlySharedMemory` mapped
+/// read-only/NX in Stage-2 SLAT on Linux MSHV; read-only section on Windows
+/// WHP; anonymous `mmap` on macOS Apple Silicon HVF) without buffering the
+/// whole archive on the host heap: an archive that does not fit `1..=max` or
+/// is not a regular file is an error, never truncated, and one whose size
+/// changes before or during sealing is refused.
 #[cfg(all(
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
@@ -908,12 +1078,13 @@ fn validate_vcpus(
             feature = "smp",
             any(
                 all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
                 all(target_os = "macos", target_arch = "aarch64")
             )
         )) {
             return Err(vcpus_error(
                 vcpus,
-                "this build cannot boot the SMP ELF syscall ABI (needs the `smp` feature on Linux x86-64 or macOS Apple Silicon)",
+                "this build cannot boot the SMP ELF syscall ABI (needs the `smp` feature on Linux x86-64, Windows x86-64, or macOS Apple Silicon)",
             ));
         }
         if !external_kernel {
@@ -942,12 +1113,13 @@ fn validate_vcpus(
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     )) {
         return Err(vcpus_error(
             vcpus,
-            "multi-vCPU needs Linux x86-64 KVM or macOS Apple Silicon HVF and a build with the `smp` feature",
+            "multi-vCPU needs Linux x86-64 (KVM or MSHV), Windows x86-64 WHP, or macOS Apple Silicon HVF and a build with the `smp` feature",
         ));
     }
     if restored {
@@ -1723,8 +1895,11 @@ fn read_fd(
 }
 
 #[cfg(not(unix))]
-fn read_stdin(_: &StdinCanceller) -> std::io::Result<Vec<u8>> {
+fn read_stdin(cancel: &StdinCanceller) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    if cancel.0.load(std::sync::atomic::Ordering::Acquire) & STDIN_CLOSED != 0 {
+        return Ok(Vec::new());
+    }
     let mut data = vec![0u8; 4096];
     let n = std::io::stdin().read(&mut data)?;
     data.truncate(n);
@@ -2547,7 +2722,14 @@ impl GuestConfig {
     #[cfg_attr(
         not(any(
             all(test, not(loom)),
-            all(feature = "smp", target_os = "linux", target_arch = "x86_64")
+            all(
+                feature = "smp",
+                any(
+                    all(target_os = "linux", target_arch = "x86_64"),
+                    all(target_os = "windows", target_arch = "x86_64"),
+                    all(target_os = "macos", target_arch = "aarch64")
+                )
+            )
         )),
         allow(dead_code)
     )]
@@ -2823,6 +3005,7 @@ fn make_guest_config(
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
@@ -2831,6 +3014,7 @@ type SealedInitrdSlot = Option<SealedSmpInitrd>;
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 )))]
@@ -2841,6 +3025,7 @@ fn sealed_initrd_orig_len(slot: &SealedInitrdSlot) -> Option<u64> {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
@@ -2851,6 +3036,7 @@ fn sealed_initrd_orig_len(slot: &SealedInitrdSlot) -> Option<u64> {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     )))]
@@ -2907,6 +3093,7 @@ fn apply_debug_options(
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     )),
@@ -2940,6 +3127,7 @@ struct SmpBuildSpec<'a> {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     )),
@@ -2954,6 +3142,7 @@ enum SmpBuildMode {
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
@@ -2962,8 +3151,7 @@ fn build_or_restore_kvm_smp(
     mode: SmpBuildMode,
     prepare: impl FnOnce(&GuestConfig),
 ) -> Result<(Sandbox, GuestConfig)> {
-    #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-    if matches!(mode, SmpBuildMode::RestorePaused(_)) {
+    if matches!(mode, SmpBuildMode::RestorePaused(_)) && !kvm_stopped_move_supported() {
         return Err(HyperlightError::NotSupported {
             reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
         }
@@ -3044,18 +3232,65 @@ fn build_or_restore_kvm_smp(
         .num_vcpus(spec.vcpus)?;
     let initrd_arg = sealed.map(|s| (initrd_base, s));
     let sandbox = match mode {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        #[cfg(all(not(feature = "mshv"), target_os = "linux", target_arch = "x86_64"))]
         SmpBuildMode::RestorePaused(paused) => builder.restore_paused_kvm_smp_with_sealed_initrd(
             paused,
             spec.timeout,
             initrd_arg,
             spec.cpl0_syscalls,
         )?,
+        #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
+        SmpBuildMode::RestorePaused(paused) => {
+            let kvm_initrd = match initrd_arg {
+                Some((_, SealedSmpInitrd::Mshv(_))) => {
+                    return Err(HyperlightError::NotSupported {
+                        reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+                    }
+                    .into());
+                }
+                Some((base, SealedSmpInitrd::Kvm(s))) => Some((base, s)),
+                None => None,
+            };
+            builder.restore_paused_kvm_smp_with_sealed_initrd(
+                paused,
+                spec.timeout,
+                kvm_initrd,
+                spec.cpl0_syscalls,
+            )?
+        }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
         SmpBuildMode::RestorePaused(_paused) => unreachable!("checked above"),
         SmpBuildMode::FreshBoot => {
-            #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+            #[cfg(all(not(feature = "mshv"), target_os = "linux", target_arch = "x86_64"))]
             let built = builder.build_kvm_smp_with_sealed_initrd(
+                spec.timeout,
+                initrd_arg,
+                spec.cpl0_syscalls,
+            );
+            #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
+            let built = match initrd_arg {
+                Some((base, SealedSmpInitrd::Mshv(s))) => builder
+                    .build_mshv_smp_with_sealed_initrd(
+                        spec.timeout,
+                        Some((base, s)),
+                        spec.cpl0_syscalls,
+                    ),
+                Some((base, SealedSmpInitrd::Kvm(s))) => builder.build_kvm_smp_with_sealed_initrd(
+                    spec.timeout,
+                    Some((base, s)),
+                    spec.cpl0_syscalls,
+                ),
+                None if linux_mshv_active() => builder.build_mshv_smp_with_sealed_initrd(
+                    spec.timeout,
+                    None,
+                    spec.cpl0_syscalls,
+                ),
+                None => {
+                    builder.build_kvm_smp_with_sealed_initrd(spec.timeout, None, spec.cpl0_syscalls)
+                }
+            };
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            let built = builder.build_whp_smp_with_sealed_initrd(
                 spec.timeout,
                 initrd_arg,
                 spec.cpl0_syscalls,
@@ -3092,6 +3327,7 @@ fn build_or_restore_kvm_smp(
     feature = "smp",
     any(
         all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
         all(target_os = "macos", target_arch = "aarch64")
     )
 )))]
@@ -3351,8 +3587,9 @@ impl SandboxBuilder {
     }
 
     /// Attach a pre-sealed [`SealedSmpInitrd`] (`1..=268,435,456` bytes) for
-    /// zero-copy reuse across Linux x86-64 KVM and macOS Apple Silicon HVF SMP
-    /// boots (and Linux x86-64 [`restore_paused_kvm_smp`](Self::restore_paused_kvm_smp)).
+    /// zero-copy reuse across Linux x86-64 (KVM and MSHV), Windows x86-64 WHP,
+    /// and macOS Apple Silicon HVF SMP boots (and Linux x86-64 KVM
+    /// [`restore_paused_kvm_smp`](Self::restore_paused_kvm_smp)).
     /// Mutually exclusive with [`initrd`](Self::initrd) and snapshots, and
     /// requires at least 2 [`vcpus`](Self::vcpus); invalid combinations fail
     /// with [`Error::Vcpus`].  When booting a runtime rootfs without an `initrd`
@@ -3362,6 +3599,7 @@ impl SandboxBuilder {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
@@ -3378,10 +3616,10 @@ impl SandboxBuilder {
     }
 
     /// The number of vCPUs, 1 by default.  More than one needs the `smp`
-    /// feature on Linux x86-64 KVM or macOS Apple Silicon HVF (at most
-    /// [`SMP_MAX_VCPUS`]) and a self-contained or embedded SMP kernel;
-    /// [`boot`](Self::boot) fails with [`Error::Vcpus`] otherwise, never
-    /// running on one vCPU.
+    /// feature on Linux x86-64 (KVM or MSHV), Windows x86-64 WHP, or macOS
+    /// Apple Silicon HVF (at most [`SMP_MAX_VCPUS`]) and a self-contained or
+    /// embedded SMP kernel; [`boot`](Self::boot) fails with [`Error::Vcpus`]
+    /// otherwise, never running on one vCPU.
     pub fn vcpus(mut self, count: u32) -> Self {
         self.vcpus = count;
         self
@@ -3389,17 +3627,17 @@ impl SandboxBuilder {
 
     /// Boot the SMP kernel in Linux ELF syscall mode (same-privilege CPL0
     /// `syscall` on x86-64; native `svc #0` via `VBAR_EL1` on arm64).
-    /// Explicit opt-in: it needs the `smp` feature on Linux x86-64 or macOS
-    /// Apple Silicon, at least 2 vCPUs, and an explicit or embedded SMP kernel;
-    /// [`boot`](Self::boot) fails with [`Error::Vcpus`] otherwise.  Fresh boot
-    /// only (no snapshot, restore or warm start).
+    /// Explicit opt-in: it needs the `smp` feature on Linux x86-64, Windows
+    /// x86-64, or macOS Apple Silicon, at least 2 vCPUs, and an explicit or
+    /// embedded SMP kernel; [`boot`](Self::boot) fails with [`Error::Vcpus`]
+    /// otherwise.  Fresh boot only (no snapshot, restore or warm start).
     pub fn smp_cpl0_syscalls(mut self, on: bool) -> Self {
         self.cpl0_syscalls = on;
         self
     }
 
     /// Boot the SMP guest this build embeds (`elfloader` verified at build time
-    /// against [`SMP_CPL0_ELF_SHA256`] on Linux x86-64 or
+    /// against [`SMP_CPL0_ELF_SHA256`] on Linux/Windows x86-64 or
     /// [`SMP_ARM64_ELF_SHA256`] on macOS Apple Silicon), so no kernel path is
     /// taken.  Requires at least 2 [`vcpus`](Self::vcpus), fresh boot, and no
     /// [`kernel`](Self::kernel).
@@ -3407,6 +3645,7 @@ impl SandboxBuilder {
         feature = "smp-embedded-guest",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
@@ -3423,6 +3662,7 @@ impl SandboxBuilder {
         feature = "smp-embedded-guest",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
@@ -4053,11 +4293,7 @@ impl SandboxBuilder {
                 "the embedded SMP guest takes no other kernel and needs the CPL0 syscall ABI",
             ));
         }
-        if !cfg!(all(
-            feature = "smp",
-            target_os = "linux",
-            target_arch = "x86_64"
-        )) {
+        if !kvm_stopped_move_supported() {
             return Err(HyperlightError::NotSupported {
                 reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
             }
@@ -5099,11 +5335,7 @@ impl AppSandbox {
     /// handle/op, `SocketTable` socket/waiter, or pending async host call is
     /// active.
     pub fn pause_kvm_smp(&mut self) -> Result<PausedMachine> {
-        if !cfg!(all(
-            feature = "smp",
-            target_os = "linux",
-            target_arch = "x86_64"
-        )) {
+        if !kvm_stopped_move_supported() {
             return Err(HyperlightError::NotSupported {
                 reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
             }
@@ -5132,11 +5364,7 @@ impl AppSandbox {
     /// `async_inbox`, `HostFs`, and `SocketTable` state before running the
     /// destination quiescence check.
     pub fn resume_paused_kvm_smp(&mut self, paused: PausedMachine) -> Result<()> {
-        if !cfg!(all(
-            feature = "smp",
-            target_os = "linux",
-            target_arch = "x86_64"
-        )) {
+        if !kvm_stopped_move_supported() {
             return Err(HyperlightError::NotSupported {
                 reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
             }
@@ -5191,11 +5419,7 @@ impl AppSandbox {
     /// refuses deterministically when any `HostFs` handle/op, `SocketTable`
     /// socket/waiter, or pending async host call is active.
     pub fn move_kvm_smp(&mut self) -> Result<()> {
-        if !cfg!(all(
-            feature = "smp",
-            target_os = "linux",
-            target_arch = "x86_64"
-        )) {
+        if !kvm_stopped_move_supported() {
             return Err(HyperlightError::NotSupported {
                 reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
             }
@@ -5213,6 +5437,25 @@ impl AppSandbox {
         Ok(self.sandbox.kvm_smp_exit_stats()?)
     }
 
+    /// Return cumulative host call, per-port VM exit, IPI, and dormant-AP
+    /// counters for this Linux x86-64 MSHV SMP sandbox.
+    #[cfg(all(
+        feature = "smp",
+        feature = "mshv",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub fn mshv_smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        Ok(self.sandbox.mshv_smp_exit_stats()?)
+    }
+
+    /// Return cumulative host call, per-port VM exit, IPI, and dormant-AP
+    /// counters for this Windows x86-64 WHP SMP sandbox.
+    #[cfg(all(feature = "smp", target_os = "windows", target_arch = "x86_64"))]
+    pub fn whp_smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        Ok(self.sandbox.whp_smp_exit_stats()?)
+    }
+
     /// Return cumulative host call, VM exit, SGI, and dormant-AP counters for
     /// this macOS Apple Silicon HVF SMP sandbox.
     #[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
@@ -5221,24 +5464,24 @@ impl AppSandbox {
     }
 
     /// Return cumulative SMP exit counters for this sandbox on the active
-    /// platform backend (`kvm_smp_exit_stats` on Linux x86-64;
-    /// `hvf_smp_exit_stats` on macOS Apple Silicon).
+    /// platform backend (`kvm_smp_exit_stats` / `mshv_smp_exit_stats` on Linux
+    /// x86-64; `whp_smp_exit_stats` on Windows x86-64; `hvf_smp_exit_stats` on
+    /// macOS Apple Silicon).
     #[cfg(all(
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
     pub fn smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        {
-            self.kvm_smp_exit_stats()
-        }
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        {
-            self.hvf_smp_exit_stats()
-        }
+        self.sandbox.smp_exit_stats().ok_or_else(|| {
+            HyperlightError::NotSupported {
+                reason: "SMP exit counters require a multi-vCPU sandbox",
+            }
+            .into()
+        })
     }
 
     /// Write an ELF64 `ET_CORE` crash dump of all initialized vCPUs (`tid = 1..=N`)
@@ -6102,6 +6345,7 @@ mod tests {
             feature = "smp",
             any(
                 all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
                 all(target_os = "macos", target_arch = "aarch64")
             )
         )) {
@@ -6115,6 +6359,7 @@ mod tests {
         feature = "smp-embedded-guest",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
@@ -6155,6 +6400,7 @@ mod tests {
             feature = "smp",
             any(
                 all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
                 all(target_os = "macos", target_arch = "aarch64")
             )
         )) {
@@ -6247,6 +6493,7 @@ mod tests {
         feature = "smp",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]

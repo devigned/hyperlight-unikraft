@@ -127,20 +127,20 @@ pub struct RunArgs {
     #[arg(long, value_name = "MIB|max")]
     scratch_mb: Option<ScratchArg>,
 
-    /// Number of vCPUs (default 1). More than one needs Linux x86-64 KVM or
-    /// macOS Apple Silicon HVF, 8 at most, no snapshot, and an explicit SMP
-    /// guest: a self-contained SMP kernel (`--kernel`) or the embedded one
-    /// (`--smp-cpl0` / `--smp-elf`). `--cpus` alone selects neither; hluk
-    /// never falls back to one vCPU.
+    /// Number of vCPUs (default 1). More than one needs Linux x86-64 (KVM or
+    /// `--features mshv`), Windows x86-64 WHP, or macOS Apple Silicon HVF, 8
+    /// at most, no snapshot, and an explicit SMP guest: a self-contained SMP
+    /// kernel (`--kernel`) or the embedded one (`--smp-cpl0` / `--smp-elf`).
+    /// `--cpus` alone selects neither; hluk never falls back to one vCPU.
     #[arg(long, value_name = "N")]
     cpus: Option<u32>,
 
     /// Boot the SMP guest embedded in this build for Linux ELF rootfs images
     /// (such as Python, C, or Bash). Needs a `smp-embedded-guest` build on
-    /// Linux x86-64 or macOS Apple Silicon, whose build verified the ELF's
-    /// pinned SHA-256, and `--cpus` of 2 or more, which alone does not select
-    /// it. No cache, kernel path or download is used. Fresh boot only: no warm
-    /// snapshot.
+    /// Linux x86-64, Windows x86-64, or macOS Apple Silicon, whose build
+    /// verified the ELF's pinned SHA-256, and `--cpus` of 2 or more, which
+    /// alone does not select it. No cache, kernel path or download is used.
+    /// Fresh boot only: no warm snapshot.
     #[arg(long, visible_alias = "smp-elf", conflicts_with_all = ["kernel", "warm"])]
     smp_cpl0: bool,
 
@@ -1232,11 +1232,12 @@ fn check_smp_request_with(
         feature = "smp-embedded-guest",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     )) {
         return Err("--smp-cpl0: this build does not embed the SMP guest \
-                    (needs the `smp-embedded-guest` feature on Linux x86-64 or macOS Apple Silicon)"
+                    (needs the `smp-embedded-guest` feature on Linux x86-64, Windows x86-64, or macOS Apple Silicon)"
             .into());
     }
     Ok(true)
@@ -1248,6 +1249,7 @@ fn embedded_smp_cpl0_builder(rootfs: Option<&Path>) -> CliResult<SandboxBuilder>
         feature = "smp-embedded-guest",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     ))]
@@ -1262,6 +1264,7 @@ fn embedded_smp_cpl0_builder(rootfs: Option<&Path>) -> CliResult<SandboxBuilder>
         feature = "smp-embedded-guest",
         any(
             all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
             all(target_os = "macos", target_arch = "aarch64")
         )
     )))]
@@ -1870,6 +1873,7 @@ mod tests {
             feature = "smp-embedded-guest",
             any(
                 all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
                 all(target_os = "macos", target_arch = "aarch64")
             )
         )) {
