@@ -50,6 +50,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and an 8-slot stat-validated cache for archives >= 64 KiB), paired with
   Hyperlight's lazy on-demand WHP surrogate pool (`0` initial, up to `512` max)
   and SLAT range pre-population on Windows.
+- Multi-vCPU KVM and Unikraft guest execution now stage `SealedKvmSmpInitrd` in
+  `2 MiB`-aligned read-only anonymous THP memory pre-faulted into Stage-2 EPT
+  (`KVM_PRE_FAULT_MEMORY`), share physical frames across read-only private
+  `ramfs` `mmap` slices (`32` slots, `64 MiB` cap, privatized on
+  `mprotect(PROT_WRITE)` or `MADV_DONTNEED`), route SMP `hostsock` sends and
+  connects synchronously over per-vCPU `G2H` lanes without pinning vCPU 0
+  callers (with initial datagram `POLLOUT` and optimistic non-blocking
+  `recvfrom`), elide cross-CPU TLB shootdowns for single-CPU private VMA
+  owners, and spin briefly (`4 us`) before `ParkVcpu` while peer vCPUs are
+  active.
 
 ## [v0.22.0]
 

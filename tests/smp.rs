@@ -151,6 +151,334 @@ async fn hostnet_waits_while_an_unrelated_call_is_pending() {
     }
 }
 
+/// Drive the `!CONFIG_LIBDEVFS` `sockwait` SMP lifecycle fixture across `2, 4, 8`
+/// vCPUs: FD 3 stays `POLLOUT` while an AP worker parks in `poll(rx, POLLIN, -1)`
+/// across the first `step`, then receives bytes `1..=16` one datagram per `step`.
+#[test]
+fn sockwait_ap_udp_poll_and_recv_across_steps() {
+    use std::collections::VecDeque;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+    use hyperlight_unikraft::hyperlight_host::SandboxBuilder as VmBuilder;
+    use hyperlight_unikraft::hyperlight_host::func::{HostFunction, Registerable};
+
+    let kernel = std::env::var_os("HLUK_SMP_SOCKWAIT_KERNEL")
+        .expect("HLUK_SMP_SOCKWAIT_KERNEL must name the paired sockwait fixture kernel");
+    let counts: Vec<u32> = match std::env::var("HLUK_SMP_VCPUS") {
+        Ok(raw) => vec![raw.parse().expect("HLUK_SMP_VCPUS")],
+        Err(_) => vec![2, 4, 8],
+    };
+
+    const PAGE_SIZE: usize = 4096;
+    const SCRATCH_SIZE: usize = 64 << 20;
+    #[cfg(target_arch = "aarch64")]
+    const EXN_STACK_TOP: u64 = 0x0000_FFFF_FFFF_DFFF - 0x70 + 1;
+    #[cfg(target_arch = "x86_64")]
+    const EXN_STACK_TOP: u64 = 0xFFFF_FFFF_FFFF_EFFF - 0x70 + 1;
+    const PAGING_BUDGET: u64 = (SCRATCH_SIZE as u64 * 3) / 4;
+    const G2H_HALF_PAGES: usize = (64usize * 1024 + 16 + 4096).div_ceil(PAGE_SIZE);
+    const G2H_POOL_PAGES: usize = 2 * G2H_HALF_PAGES;
+    const H2G_BUFFER_SIZE: usize = 32 * 1024;
+    const H2G_POOL_PAGES: usize =
+        VmBuilder::DEFAULT_HOST_TO_GUEST_QUEUE_SIZE * H2G_BUFFER_SIZE / PAGE_SIZE;
+
+    for vcpus in counts {
+        let out_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let exited = Arc::new(Mutex::new(None::<i32>));
+        let next_fd = Arc::new(AtomicI32::new(3));
+        let rx_queue = Arc::new(Mutex::new(VecDeque::<u8>::new()));
+
+        let mut funcs = hyperlight_unikraft::HostFunctions::default();
+        {
+            let out_buf = Arc::clone(&out_buf);
+            funcs
+                .register_host_function(
+                    "HostWrite",
+                    HostFunction::concurrent(move |b: Vec<u8>| {
+                        let len = b.len() as i32;
+                        out_buf.lock().unwrap().extend_from_slice(&b);
+                        Ok(len)
+                    }),
+                )
+                .unwrap();
+        }
+        {
+            let out_buf = Arc::clone(&out_buf);
+            funcs
+                .register_host_function(
+                    "HostWriteErr",
+                    HostFunction::concurrent(move |b: Vec<u8>| {
+                        let len = b.len() as i32;
+                        out_buf.lock().unwrap().extend_from_slice(&b);
+                        Ok(len)
+                    }),
+                )
+                .unwrap();
+        }
+        {
+            let out_buf = Arc::clone(&out_buf);
+            funcs
+                .register_host_function(
+                    "HostPrint",
+                    HostFunction::concurrent(move |msg: String| {
+                        let b = msg.into_bytes();
+                        let len = b.len() as i32;
+                        out_buf.lock().unwrap().extend_from_slice(&b);
+                        Ok(len)
+                    }),
+                )
+                .unwrap();
+        }
+        funcs
+            .register_host_function("GetCmdLine", || Ok("unikraft-hyperlight".to_string()))
+            .unwrap();
+        funcs
+            .register_host_function("GetMounts", || Ok(String::new()))
+            .unwrap();
+        funcs
+            .register_host_function("GetPagingBudget", || Ok(PAGING_BUDGET))
+            .unwrap();
+        funcs
+            .register_host_function("GetInitrdBase", || Ok(0u64))
+            .unwrap();
+        funcs
+            .register_host_function("GetInitrdSize", || Ok(0u64))
+            .unwrap();
+        funcs
+            .register_host_function("GetExnStackTop", || Ok(EXN_STACK_TOP))
+            .unwrap();
+        funcs
+            .register_host_function(
+                "GetWallClockNs",
+                HostFunction::concurrent(|| {
+                    Ok(SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap()
+                        .as_nanos() as u64)
+                }),
+            )
+            .unwrap();
+        funcs
+            .register_host_function("GetTscHz", || Ok(0u64))
+            .unwrap();
+        funcs
+            .register_host_function(
+                "GetRandomBytes",
+                HostFunction::concurrent(|len: u64| Ok(vec![0x5Au8; (len as usize).min(4096)])),
+            )
+            .unwrap();
+        funcs
+            .register_host_function("GetHostFsChunkSize", || Ok(65536u64))
+            .unwrap();
+        funcs
+            .register_host_function("GetEnvVars", || Ok(String::new()))
+            .unwrap();
+        funcs
+            .register_host_function("GetResumeState", || Ok(Vec::<u8>::new()))
+            .unwrap();
+        funcs
+            .register_host_function("GetResolvConf", || Ok(String::new()))
+            .unwrap();
+        funcs
+            .register_host_function(
+                "ReadStdin",
+                HostFunction::concurrent(|| Ok(Vec::<u8>::new())),
+            )
+            .unwrap();
+        funcs
+            .register_host_function(
+                "ConsoleIsTerminal",
+                HostFunction::concurrent(|_: i32| Ok(0)),
+            )
+            .unwrap();
+        funcs
+            .register_host_function(
+                "Yield",
+                HostFunction::concurrent(|_ns: u64, _flags: i32, _status: i32, _b: Vec<u8>| Ok(0)),
+            )
+            .unwrap();
+        funcs
+            .register_host_function("DriverReady", HostFunction::concurrent(|| Ok(0)))
+            .unwrap();
+        funcs
+            .register_host_function("CallStarted", HostFunction::concurrent(|| Ok(0)))
+            .unwrap();
+        funcs
+            .register_host_function(
+                "CallDone",
+                HostFunction::concurrent(|_status: i32, _bytes: Vec<u8>| Ok(0)),
+            )
+            .unwrap();
+        funcs
+            .register_host_function(
+                "HostCall",
+                HostFunction::concurrent(|_name: String, _args: Vec<u8>| Ok(Vec::<u8>::new())),
+            )
+            .unwrap();
+        funcs
+            .register_host_function("AsyncHostCallInit", |_version: u64| Ok(0u64))
+            .unwrap();
+        funcs
+            .register_host_function(
+                "AsyncHostCallBatch",
+                HostFunction::concurrent(|_bytes: Vec<u8>| Ok(Vec::<u8>::new())),
+            )
+            .unwrap();
+        funcs
+            .register_host_function("CallRejected", HostFunction::concurrent(|| Ok(0)))
+            .unwrap();
+        {
+            let exited = Arc::clone(&exited);
+            funcs
+                .register_host_function(
+                    "Exited",
+                    HostFunction::concurrent(move |status: i32| {
+                        *exited.lock().unwrap() = Some(status);
+                        Ok(0)
+                    }),
+                )
+                .unwrap();
+        }
+        {
+            let next_fd = Arc::clone(&next_fd);
+            funcs
+                .register_host_function(
+                    "net_socket",
+                    HostFunction::concurrent(move |_af: i32, _ty: i32, _proto: i32| {
+                        Ok(next_fd.fetch_add(1, Ordering::Relaxed))
+                    }),
+                )
+                .unwrap();
+        }
+        {
+            let rx_queue = Arc::clone(&rx_queue);
+            funcs
+                .register_host_function(
+                    "net_poll",
+                    HostFunction::concurrent(move |reqs: Vec<u8>, _timeout_ms: i32| {
+                        let has_rx = !rx_queue.lock().unwrap().is_empty();
+                        let mut ready = 0i32;
+                        let mut revents = Vec::with_capacity(reqs.len() / 8);
+                        for entry in reqs.as_chunks::<8>().0 {
+                            let fd = i32::from_le_bytes(entry[..4].try_into().unwrap());
+                            let ev = i16::from_le_bytes(entry[4..6].try_into().unwrap());
+                            let mut rev = 0i16;
+                            if (ev & 0x0004) != 0 && (fd == 3 || fd == 4) {
+                                rev |= 0x0004;
+                            }
+                            if (ev & 0x0001) != 0 && fd == 4 && has_rx {
+                                rev |= 0x0001;
+                            }
+                            if rev != 0 {
+                                ready += 1;
+                            }
+                            revents.push(rev);
+                        }
+                        let mut out = Vec::with_capacity(4 + revents.len() * 2);
+                        out.extend_from_slice(&ready.to_le_bytes());
+                        for r in revents {
+                            out.extend_from_slice(&r.to_le_bytes());
+                        }
+                        Ok(out)
+                    }),
+                )
+                .unwrap();
+        }
+        {
+            let rx_queue = Arc::clone(&rx_queue);
+            funcs
+                .register_host_function(
+                    "net_recvfrom",
+                    HostFunction::concurrent(move |fd: i32, _len: i32| {
+                        if fd != 4 {
+                            return Ok((-9i32).to_le_bytes().to_vec());
+                        }
+                        let Some(byte) = rx_queue.lock().unwrap().pop_front() else {
+                            return Ok((-11i32).to_le_bytes().to_vec());
+                        };
+                        let mut out = Vec::with_capacity(12);
+                        out.extend_from_slice(&1i32.to_le_bytes());
+                        out.extend_from_slice(&0i32.to_le_bytes());
+                        out.extend_from_slice(&0u16.to_le_bytes());
+                        out.push(0u8);
+                        out.push(byte);
+                        Ok(out)
+                    }),
+                )
+                .unwrap();
+        }
+        funcs
+            .register_host_function("net_close", HostFunction::concurrent(|_fd: i32| Ok(0)))
+            .unwrap();
+
+        let builder = VmBuilder::from_file(&kernel)
+            .scratch_size(SCRATCH_SIZE)
+            .guest_to_host_pool_pages(G2H_POOL_PAGES)
+            .host_to_guest_buffer_size(H2G_BUFFER_SIZE)
+            .host_to_guest_pool_pages(H2G_POOL_PAGES)
+            .host_functions(funcs)
+            .num_vcpus(vcpus)
+            .unwrap();
+        let timeout = Duration::from_secs(15);
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let mut sb = {
+            #[cfg(feature = "mshv")]
+            {
+                if std::path::Path::new("/dev/mshv").exists() {
+                    builder.build_mshv_smp(timeout).unwrap()
+                } else {
+                    builder.build_kvm_smp(timeout).unwrap()
+                }
+            }
+            #[cfg(not(feature = "mshv"))]
+            {
+                builder.build_kvm_smp(timeout).unwrap()
+            }
+        };
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let mut sb = builder.build_whp_smp(timeout).unwrap();
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let mut sb = builder.build_hvf_smp(timeout).unwrap();
+
+        // First step: no datagram queued yet, so the AP receiver must stay parked.
+        assert_eq!(*exited.lock().unwrap(), None, "sockwait exited during boot");
+        let t_first = Instant::now();
+        let _: Vec<u8> = sb.call("step", ()).unwrap();
+        assert!(t_first.elapsed() < Duration::from_millis(150));
+        assert_eq!(
+            *exited.lock().unwrap(),
+            None,
+            "sockwait exited before receiving datagrams"
+        );
+
+        // Deliver bytes 1..=16 one datagram per step.
+        for b in 1u8..=16 {
+            rx_queue.lock().unwrap().push_back(b);
+            let t_step = Instant::now();
+            let _: Vec<u8> = sb.call("step", ()).unwrap();
+            assert!(
+                t_step.elapsed() < Duration::from_millis(150),
+                "sockwait step {b} took {:?}",
+                t_step.elapsed()
+            );
+        }
+
+        // Allow up to 4 drain steps for join + exit if needed.
+        for _ in 0..4 {
+            if exited.lock().unwrap().is_some() {
+                break;
+            }
+            let _: Vec<u8> = sb.call("step", ()).unwrap();
+        }
+
+        let text = String::from_utf8_lossy(&out_buf.lock().unwrap()).into_owned();
+        assert_eq!(*exited.lock().unwrap(), Some(0), "vcpus={vcpus}: {text:?}");
+        assert!(text.contains("smptest: PASS"), "vcpus={vcpus}: {text:?}");
+    }
+}
+
 pub(crate) fn push_cpio_entry(
     out: &mut Vec<u8>,
     ino: u32,

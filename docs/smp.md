@@ -23,12 +23,12 @@ to one vCPU.
 - `smp-embedded-guest` (implies `smp`): embeds one verified SMP `elfloader` at
   build time, checked in `build.rs` against its pinned SHA-256 and byte length:
   - **Linux and Windows x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
-    (`487e47d4e14b45940ec30ad806bdbd016e13c34e082be445789ab3d387e8abb4`),
-    `SMP_CPL0_ELF_SIZE` (`1,007,320` bytes).
+    (`0d12f4beb48fe42cd65bdebf558f9ece9b825915bc56a5ecbcf37400c5bf24d4`),
+    `SMP_CPL0_ELF_SIZE` (`1,019,672` bytes).
   - **macOS Apple Silicon (`HLUK_SMP_ARM64_ELF`, or `HLUK_SMP_CPL0_ELF`):**
     `SMP_ARM64_ELF_SHA256`
-    (`f208243cadcf74dd433ea9f495fedd593bdb18c69035522c153a45bc7acd77dd`),
-    `SMP_ARM64_ELF_SIZE` (`1,183,768` bytes).
+    (`615087eda79a0e52b83723c2b3111b501f5911b969f38786cddbcda0ca12ef8b`),
+    `SMP_ARM64_ELF_SIZE` (`1,202,136` bytes).
 
 ```sh
 # Linux x86-64 (KVM):
@@ -70,8 +70,10 @@ Two guest boot modes exist at `2..=8` vCPUs:
 - **Read-only initrd windows and `SealedSmpInitrd`:** On SMP boot (and Linux
   x86-64 `restore_paused_kvm_smp`), `.initrd(path)` stream-seals a regular,
   non-empty CPIO archive (up to `268,435,456` bytes, `0x1000_0000`, `256 MiB`)
-  into an immutable host backing (`SealedKvmSmpInitrd` unlinked `memfd` on Linux
-  KVM; `SealedMshvSmpInitrd` host-pinnable `ReadonlySharedMemory` mapped
+  into an immutable host backing (`SealedKvmSmpInitrd` `2 MiB`-aligned
+  read-only anonymous THP mapping with `PROT_NONE` guard pages, pre-faulted
+  into Stage-2 EPT via `KVM_PRE_FAULT_MEMORY`, on Linux KVM;
+  `SealedMshvSmpInitrd` host-pinnable `ReadonlySharedMemory` mapped
   read-only/NX in Stage-2 SLAT on Linux MSHV; `SealedWhpSmpInitrd` read-only
   section on Windows WHP; `SealedHvfSmpInitrd` read-only `mmap` padded to
   16 KiB Stage-2 alignment on macOS HVF) without buffering the whole archive on

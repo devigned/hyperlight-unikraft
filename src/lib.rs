@@ -1017,12 +1017,14 @@ fn validate_sealed_smp_initrd(
 }
 
 /// Stream-seal an SMP guest's initrd file into an immutable host backing
-/// (unlinked `memfd` on Linux KVM; host-pinnable `ReadonlySharedMemory` mapped
-/// read-only/NX in Stage-2 SLAT on Linux MSHV; read-only section on Windows
-/// WHP; anonymous `mmap` on macOS Apple Silicon HVF) without buffering the
-/// whole archive on the host heap: an archive that does not fit `1..=max` or
-/// is not a regular file is an error, never truncated, and one whose size
-/// changes before or during sealing is refused.
+/// (`2 MiB`-aligned read-only anonymous THP mapping with `PROT_NONE` guard
+/// pages, pre-faulted into Stage-2 EPT via `KVM_PRE_FAULT_MEMORY`, on Linux
+/// KVM; host-pinnable `ReadonlySharedMemory` mapped read-only/NX in Stage-2
+/// SLAT on Linux MSHV; read-only section on Windows WHP; anonymous `mmap` on
+/// macOS Apple Silicon HVF) without buffering the whole archive on the host
+/// heap: an archive that does not fit `1..=max` or is not a regular file is an
+/// error, never truncated, and one whose size changes before or during sealing
+/// is refused.
 #[cfg(all(
     feature = "smp",
     any(
@@ -2832,7 +2834,7 @@ fn cpio_cache_key(path: &Path) -> Option<CpioCacheKey> {
 
 /// Scan a CPIO archive in one pass for the driver entry point and (when
 /// `need_runtime` is true) an optional `etc/hluk-runtime` marker file.
-#[cfg(test)]
+#[cfg(all(test, not(any(loom, hluk_loom))))]
 fn scan_cpio(path: &Path) -> CpioScan {
     scan_cpio_with(path, true)
 }
@@ -2982,7 +2984,7 @@ fn scan_cpio_reader<R: std::io::Read + Seek>(
 }
 
 /// Resolve the entry point: explicit value → auto-detected from initrd → None.
-#[cfg(test)]
+#[cfg(all(test, not(any(loom, hluk_loom))))]
 fn resolve_entry(entry: &Option<String>, initrd: &Option<PathBuf>) -> Option<String> {
     if let Some(e) = entry {
         return Some(e.clone());
@@ -7094,14 +7096,14 @@ mod tests {
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "487e47d4e14b45940ec30ad806bdbd016e13c34e082be445789ab3d387e8abb4"
+            "0d12f4beb48fe42cd65bdebf558f9ece9b825915bc56a5ecbcf37400c5bf24d4"
         );
-        assert_eq!(SMP_CPL0_ELF_SIZE, 1_007_320);
+        assert_eq!(SMP_CPL0_ELF_SIZE, 1_019_672);
         assert_eq!(
             SMP_ARM64_ELF_SHA256,
-            "f208243cadcf74dd433ea9f495fedd593bdb18c69035522c153a45bc7acd77dd"
+            "615087eda79a0e52b83723c2b3111b501f5911b969f38786cddbcda0ca12ef8b"
         );
-        assert_eq!(SMP_ARM64_ELF_SIZE, 1_183_768);
+        assert_eq!(SMP_ARM64_ELF_SIZE, 1_202_136);
         let hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
             .elf_sha256()
             .iter()

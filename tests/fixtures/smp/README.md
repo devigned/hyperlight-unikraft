@@ -20,6 +20,13 @@ None is built or embedded by default Cargo builds.
   `tests/smp_combined.rs`).  A BSP driver parks on an asynchronous
   `combined.hold` `HostCall` while three candidate workers on distinct APs
   overlap synchronous `hostfs` I/O, UDP datagram echoes, and a timed `poll`.
+- `kernel/unikraft/plat/hyperlight/tests/lifecycle/sockwait.c`:
+  `!CONFIG_LIBDEVFS` UDP readiness and step-by-step datagram delivery fixture
+  (`HLUK_SMP_SOCKWAIT_KERNEL`, driven by
+  `sockwait_ap_udp_poll_and_recv_across_steps` in `tests/smp.rs`).  Verifies
+  immediate `POLLOUT` on an idle UDP socket while an AP receiver parks in
+  `poll(rx, POLLIN, -1)` across the first `step` and receives bytes `1..=16`
+  one datagram per `step`.
 
 Build native C fixtures against the SMP Unikraft tree (`CONFIG_PLAT_HYPERLIGHT=y`,
 `CONFIG_HYPERLIGHT_SMP=y`, `CONFIG_HYPERLIGHT_SMP_SCHED=y`,
