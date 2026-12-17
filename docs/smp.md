@@ -23,12 +23,12 @@ to one vCPU.
 - `smp-embedded-guest` (implies `smp`): embeds one verified SMP `elfloader` at
   build time, checked in `build.rs` against its pinned SHA-256 and byte length:
   - **Linux and Windows x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
-    (`0d12f4beb48fe42cd65bdebf558f9ece9b825915bc56a5ecbcf37400c5bf24d4`),
-    `SMP_CPL0_ELF_SIZE` (`1,019,672` bytes).
+    (`0787ee72ce532896dde1049926fec8d459a07b47f14e73e90ae45d396e50f773`),
+    `SMP_CPL0_ELF_SIZE` (`1,032,024` bytes).
   - **macOS Apple Silicon (`HLUK_SMP_ARM64_ELF`, or `HLUK_SMP_CPL0_ELF`):**
     `SMP_ARM64_ELF_SHA256`
-    (`615087eda79a0e52b83723c2b3111b501f5911b969f38786cddbcda0ca12ef8b`),
-    `SMP_ARM64_ELF_SIZE` (`1,202,136` bytes).
+    (`3309f1c5256a40cc43a7fc8b9c3bc1611c4c0dea92f8731745ebf66296b638cf`),
+    `SMP_ARM64_ELF_SIZE` (`1,210,968` bytes).
 
 ```sh
 # Linux x86-64 (KVM):
@@ -88,18 +88,23 @@ Two guest boot modes exist at `2..=8` vCPUs:
   runtime rootfses).  Empty, non-regular, oversize, concurrently mutated,
   `vcpus == 1`, snapshot, or `.initrd(...)` + `.sealed_smp_initrd(...)` inputs
   fail with `Error::Vcpus` and are never truncated.
-- **Single-VAS PIE reservation and cross-owner VMA fence:** Unikraft's
-  multi-process mode (`CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS=y`) shares one
-  `uk_vas` (`CR3` / `TTBR0_EL1`) across processes while tagging each process's
-  user VMAs with a distinct `mmap_owner`.  During `ET_DYN` PIE `execve`,
-  `app-elfloader`'s `do_elf_load_vfs` reserves `[vabase, vabase + valen)` as
-  `PROT_NONE` under the new process's `mmap_exec_owner`, trims alignment
-  padding, and maps `PT_LOAD` and `.bss` segments in place with `MAP_FIXED` (on
-  arm64, maintaining `IC IVAU` / `DSB ISH` / `ISB` I/D-cache coherence before
-  entering loaded text).  Under `vmem_lock(vas)`, `uk_vma_check_owner` refuses
-  (`-EPERM`, or `-ENOMEM` on `mremap` grow) any user `munmap`, anonymous or
-  file-backed `MAP_FIXED`, `mprotect`, `mremap` shrink, or `madvise` overlapping
-  another process's VMA.
+- **Single-VAS PIE reservation, `2 MiB` `ramfs` sharing, and cross-owner VMA
+  fence:** Unikraft's multi-process mode (`CONFIG_LIBPOSIX_PROCESS_MULTIPROCESS=y`)
+  shares one `uk_vas` (`CR3` / `TTBR0_EL1`) across processes while tagging each
+  process's user VMAs with a distinct `mmap_owner`.  During `ET_DYN` PIE
+  `execve`, `app-elfloader`'s `elf_vfs_parse_and_load` reads ELF and program
+  headers via bounded `pread`, reserves `[vabase, vabase + valen)` as
+  `PROT_NONE` under `mmap_exec_owner` via `MAP_ALIGNED` (`2 MiB` alignment for
+  spans `>= 2 MiB`, falling back to over-map and trim), and maps `PT_LOAD` and
+  `.bss` segments in place with `MAP_FIXED` (maintaining `IC IVAU` / `DSB ISH` /
+  `ISB` I/D-cache coherence on arm64).  Read-only private `ramfs` mappings share
+  cached `2 MiB` and `4 KiB` physical frames (`mmap_roshare_ops`) and use
+  break-before-make invalidation and TLB flushes when sub-`2 MiB`
+  `mprotect(PROT_WRITE)`, `madvise(MADV_DONTNEED)`, or `munmap` operations split
+  a large leaf.  Under `vmem_lock(vas)`, `uk_vma_check_owner` refuses (`-EPERM`,
+  or `-ENOMEM` on `mremap` grow) any user `munmap`, anonymous or file-backed
+  `MAP_FIXED`, `mprotect`, `mremap` shrink, or `madvise` overlapping another
+  process's VMA.
 
 ## Concurrent Host I/O, Epoch Scheduling, and Exit Telemetry
 

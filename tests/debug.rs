@@ -574,7 +574,7 @@ mod gdb_tests {
         }
         #[cfg(target_arch = "x86_64")]
         {
-            0x120a0
+            0x120b0
         }
     }
 
@@ -684,5 +684,224 @@ mod gdb_tests {
             out.contains("MY_VAR=gdb_ok") && out.contains("GREETING=detached"),
             "{out:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn smp_gdb_rsp_reads_2mib_pie_text_at_nonzero_page_offset() {
+        #[cfg(feature = "crashdump")]
+        use super::support::parse_core_in_dir;
+
+        const ENTRY_OFF: usize = 0x123400;
+        const PROBE_OFF: usize = 0x015234;
+        const BOUNDARY_OFF: usize = 0x1fffe0;
+
+        #[cfg(target_arch = "x86_64")]
+        const ELF_MACHINE: u16 = 62;
+        #[cfg(target_arch = "aarch64")]
+        const ELF_MACHINE: u16 = 183;
+
+        // Position-independent `_start` at `vabase + ENTRY_OFF` (`0x123400`):
+        // writes 8-byte `entry_va` to stdout (`fd = 1`), blocks in `read(0, .., 1)`
+        // so the 2.25 MiB `ET_DYN` PIE `.text` VMA remains mapped in Stage-1
+        // with a 2 MiB block leaf over `[vabase, vabase + 0x200000)`, then
+        // calls `exit_group(0)`.
+        #[cfg(target_arch = "x86_64")]
+        const STUB_CODE: &[u8] = &[
+            0x48, 0x8d, 0x35, 0xf9, 0xff, 0xff, 0xff, // leaq -7(%rip), %rsi
+            0x56, // pushq %rsi
+            0x48, 0x89, 0xe6, // movq %rsp, %rsi
+            0xbf, 0x01, 0x00, 0x00, 0x00, // movl $1, %edi
+            0xba, 0x08, 0x00, 0x00, 0x00, // movl $8, %edx
+            0xb8, 0x01, 0x00, 0x00, 0x00, // movl $1, %eax (write)
+            0x0f, 0x05, // syscall
+            0x31, 0xff, // xorl %edi, %edi
+            0x48, 0x89, 0xe6, // movq %rsp, %rsi
+            0xba, 0x01, 0x00, 0x00, 0x00, // movl $1, %edx
+            0x31, 0xc0, // xorl %eax, %eax (read)
+            0x0f, 0x05, // syscall
+            0x31, 0xff, // xorl %edi, %edi
+            0xb8, 0xe7, 0x00, 0x00, 0x00, // movl $231, %eax (exit_group)
+            0x0f, 0x05, // syscall
+        ];
+        #[cfg(target_arch = "aarch64")]
+        const STUB_CODE: &[u8] = &[
+            0x01, 0x00, 0x00, 0x10, // adr x1, #0
+            0xe1, 0x0f, 0x1f, 0xf8, // str x1, [sp, #-16]!
+            0x20, 0x00, 0x80, 0xd2, // mov x0, #1
+            0xe1, 0x03, 0x00, 0x91, // mov x1, sp
+            0x02, 0x01, 0x80, 0xd2, // mov x2, #8
+            0x08, 0x08, 0x80, 0xd2, // mov x8, #64 (write)
+            0x01, 0x00, 0x00, 0xd4, // svc #0
+            0x00, 0x00, 0x80, 0xd2, // mov x0, #0
+            0xe1, 0x03, 0x00, 0x91, // mov x1, sp
+            0x22, 0x00, 0x80, 0xd2, // mov x2, #1
+            0xe8, 0x07, 0x80, 0xd2, // mov x8, #63 (read)
+            0x01, 0x00, 0x00, 0xd4, // svc #0
+            0x00, 0x00, 0x80, 0xd2, // mov x0, #0
+            0xc8, 0x0b, 0x80, 0xd2, // mov x8, #94 (exit_group)
+            0x01, 0x00, 0x00, 0xd4, // svc #0
+        ];
+
+        let expected_pattern = |off: usize, len: usize| -> Vec<u8> {
+            (off..off + len)
+                .map(|k| {
+                    let tile_i = k & 4095;
+                    ((tile_i.wrapping_mul(131) ^ (tile_i >> 8).wrapping_mul(17) ^ 0xa5) & 0xff)
+                        as u8
+                })
+                .collect()
+        };
+        let expected_probe = expected_pattern(PROBE_OFF, 48);
+        let expected_boundary = expected_pattern(BOUNDARY_OFF, 64);
+        let stub_hex: String = STUB_CODE.iter().map(|b| format!("{b:02x}")).collect();
+
+        let py_rootfs = env_path(
+            "HLUK_SMP_SYSCALL_ROOTFS",
+            &[
+                "build-elfloader/python-rootfs.cpio",
+                "build-elfloader/python.cpio",
+            ],
+        );
+        let port = alloc_debug_port();
+        let sync_dir = tempfile::tempdir().unwrap();
+        let done_file = sync_dir.path().join("done");
+
+        let boot_done = Arc::new(Barrier::new(2));
+        let boot_done_client = Arc::clone(&boot_done);
+        let (vabase_tx, vabase_rx) = std::sync::mpsc::channel::<u64>();
+
+        let client_handle = std::thread::spawn(move || {
+            let mut rsp = RspClient::connect(port, Duration::from_secs(15));
+            let _ = rsp.send_cmd("qSupported:multiprocess-;swbreak+;hwbreak+");
+            let stop0 = rsp.send_cmd("?");
+            assert!(stop0.starts_with("T05") || stop0.starts_with("S05"));
+
+            // Let `boot()` and Call 1 establish the 2.25 MiB `ET_DYN` PIE mapping,
+            // then interrupt Call 2 via `\x03` while the guest waits on `/mnt/sync/done`.
+            rsp.write_packet("vCont;c");
+            boot_done_client.wait();
+
+            let vabase = vabase_rx.recv().unwrap();
+            rsp.stream.write_all(&[0x03]).unwrap();
+            rsp.stream.flush().unwrap();
+            let ctrlc_stop = rsp.recv_packet();
+            assert!(
+                ctrlc_stop.starts_with("T02") || ctrlc_stop.starts_with("T05"),
+                "unexpected Ctrl-C stop reply: {ctrlc_stop}"
+            );
+
+            // Translate and read inside the 2 MiB Stage-1 block leaf (`[vabase, vabase + 2 MiB)`):
+            // 1. Base of the 2 MiB block (`+0x0`).
+            assert_eq!(&rsp.read_mem(1, vabase, 4), b"\x7fELF");
+            // 2. Non-zero 4 KiB page index (`0x15`) and non-zero byte offset (`0x234`).
+            assert_eq!(
+                rsp.read_mem(1, vabase + PROBE_OFF as u64, expected_probe.len()),
+                expected_probe
+            );
+            // 3. Entry stub at non-zero page index (`0x123`) and offset (`0x400`) on both vCPUs.
+            for tid in [1u32, 2] {
+                assert_eq!(
+                    rsp.read_mem(tid, vabase + ENTRY_OFF as u64, STUB_CODE.len()),
+                    STUB_CODE
+                );
+            }
+            // 4. Cross-leaf read straddling `2 MiB - 32` into the 4 KiB tail leaf.
+            assert_eq!(
+                rsp.read_mem(1, vabase + BOUNDARY_OFF as u64, expected_boundary.len()),
+                expected_boundary
+            );
+
+            std::fs::write(&done_file, b"ok").unwrap();
+            assert_eq!(rsp.send_cmd("D"), "OK");
+        });
+
+        let mut sb = smp_kernel_base()
+            .initrd(&py_rootfs)
+            .scratch_mb(256)
+            .vcpus(2)
+            .mount(Mount::ro(sync_dir.path(), "/mnt/sync"))
+            .guest_core_dump(true)
+            .guest_debug_port(port)
+            .echo_output(false)
+            .boot()
+            .unwrap();
+        boot_done.wait();
+
+        let setup_script = format!(
+            r#"
+import os, struct, subprocess
+SIZE = 0x240000
+ENTRY = {ENTRY_OFF}
+tile = bytes(((k * 131 ^ ((k >> 8) * 17) ^ 0xa5) & 0xff) for k in range(4096))
+buf = bytearray(tile * (SIZE // 4096))
+ehdr = struct.pack(
+    "<16sHHIQQQIHHHHHH",
+    b"\x7fELF\x02\x01\x01" + b"\x00" * 9,
+    3, {ELF_MACHINE}, 1, ENTRY, 64, 0, 0, 64, 56, 1, 0, 0, 0,
+)
+phdr = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, SIZE, SIZE, 0x200000)
+buf[0:64] = ehdr
+buf[64:120] = phdr
+stub = bytes.fromhex("{stub_hex}")
+buf[ENTRY:ENTRY + len(stub)] = stub
+with open("/tmp/pie2m", "wb") as f:
+    f.write(buf)
+os.chmod("/tmp/pie2m", 0o755)
+PIE_PROC = subprocess.Popen(["/tmp/pie2m"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+raw = PIE_PROC.stdout.read(8)
+assert len(raw) == 8, f"short stdout from pie2m: {{raw!r}}"
+entry_va = struct.unpack("<Q", raw)[0]
+vabase = entry_va - ENTRY
+print(f"PIE_VABASE=0x{{vabase:x}}")
+"#
+        );
+        if let Err(e) = sb.run(setup_script).await {
+            panic!("setup_script failed ({e:?}): {}", sb.drain_output());
+        }
+        let out1 = sb.drain_output();
+        let vabase = out1
+            .lines()
+            .find_map(|l| l.strip_prefix("PIE_VABASE=0x"))
+            .and_then(|h| u64::from_str_radix(h.trim(), 16).ok())
+            .unwrap_or_else(|| panic!("missing PIE_VABASE in guest output: {out1:?}"));
+        assert_ne!(vabase, 0);
+        assert_eq!(
+            vabase & 0x1f_ffff,
+            0,
+            "expected 2 MiB-aligned PIE vabase from MAP_ALIGNED(21), got {vabase:#x}"
+        );
+
+        #[cfg(feature = "crashdump")]
+        {
+            let dump_dir = tempfile::tempdir().unwrap();
+            sb.generate_crashdump_to_dir(dump_dir.path()).unwrap();
+            let core = parse_core_in_dir(dump_dir.path());
+            assert!(
+                core.contains_vaddr(vabase + ENTRY_OFF as u64, STUB_CODE.len() as u64),
+                "ET_CORE missing 2 MiB PIE .text at {:#x}",
+                vabase + ENTRY_OFF as u64
+            );
+        }
+
+        vabase_tx.send(vabase).unwrap();
+
+        sb.run(
+            r#"
+import os, time
+deadline = time.monotonic() + 10.0
+while not os.path.exists("/mnt/sync/done"):
+    assert time.monotonic() < deadline, "timed out waiting for GDB client sentinel"
+PIE_PROC.stdin.write(b"x")
+PIE_PROC.stdin.close()
+rc = PIE_PROC.wait(timeout=5)
+os.unlink("/tmp/pie2m")
+assert rc == 0, f"pie2m exited with {rc}"
+print("PIE_DONE=ok")
+"#,
+        )
+        .await
+        .unwrap();
+        client_handle.join().unwrap();
+        assert!(sb.drain_output().contains("PIE_DONE=ok"));
     }
 }

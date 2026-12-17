@@ -63,3 +63,13 @@ drive:
 - **Litmus #6:** random-offset `InterruptHandle::kill()` during guest compute,
   TLB shootdown IPIs, and concurrent AP `hostfs`/`HostWrite` + BSP `HostCall`
   storms, followed by recovery onto a fresh `PausedMachine`.
+
+## `hl_roshare_bbm.rs`
+
+Dual-architecture (`x86_64` and `aarch64`) `#![no_std]` static-PIE stress
+binary compiled offline by `tests/smp.rs` (`large_page_and_ramfs_stress`) via
+`rustc`.  Drives `2 MiB`-aligned `mmap_roshare` block mappings over a `6 MiB`
+regular `ramfs` file across `8` `CLONE_THREAD` sibling workers (`MMAP_OWNER_MULTI`)
+and `4` concurrent child processes, exercising sub-`2 MiB` break-before-make
+page splits (`mprotect(PROT_WRITE)`, `madvise(MADV_DONTNEED)`, interior
+`munmap`), `roshare_privatize`, and cross-CPU TLB shootdowns.

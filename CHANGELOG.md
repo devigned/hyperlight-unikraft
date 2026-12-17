@@ -60,6 +60,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `recvfrom`), elide cross-CPU TLB shootdowns for single-CPU private VMA
   owners, and spin briefly (`4 us`) before `ParkVcpu` while peer vCPUs are
   active.
+- Multi-vCPU guest scaling and large-page Stage-1 support: Unikraft now maps
+  aligned read-only `ramfs` slices with `2 MiB` Stage-1 leaves and
+  break-before-make splits on sub-page `mprotect`/`munmap`/`MADV_DONTNEED`,
+  loads VFS ELF headers via bounded `pread` with `MAP_ALIGNED` PIE placement,
+  scales `dentry_hash_lock`, `ramfs_lock`, and per-inode `rn_iolock` for
+  concurrent `pread`, and uses wake-one contended mutexes and per-CPU `4 KiB`
+  allocator magazines with pre-faulted stack headroom; Hyperlight decodes
+  `2 MiB` and `1 GiB` guest Stage-1 block leaves across snapshots,
+  `PausedMachine` moves, `ET_CORE` crash dumps, and GDB GVA translation.
 
 ## [v0.22.0]
 

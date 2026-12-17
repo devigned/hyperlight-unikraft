@@ -7096,14 +7096,14 @@ mod tests {
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "0d12f4beb48fe42cd65bdebf558f9ece9b825915bc56a5ecbcf37400c5bf24d4"
+            "0787ee72ce532896dde1049926fec8d459a07b47f14e73e90ae45d396e50f773"
         );
-        assert_eq!(SMP_CPL0_ELF_SIZE, 1_019_672);
+        assert_eq!(SMP_CPL0_ELF_SIZE, 1_032_024);
         assert_eq!(
             SMP_ARM64_ELF_SHA256,
-            "615087eda79a0e52b83723c2b3111b501f5911b969f38786cddbcda0ca12ef8b"
+            "3309f1c5256a40cc43a7fc8b9c3bc1611c4c0dea92f8731745ebf66296b638cf"
         );
-        assert_eq!(SMP_ARM64_ELF_SIZE, 1_202_136);
+        assert_eq!(SMP_ARM64_ELF_SIZE, 1_210_968);
         let hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
             .elf_sha256()
             .iter()

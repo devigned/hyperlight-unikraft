@@ -2442,3 +2442,435 @@ spin()
         assert!(sb.drain_output().contains("Hello"));
     }
 }
+
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "windows", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
+mod large_page_and_ramfs_stress {
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+    use std::sync::OnceLock;
+
+    use hyperlight_unikraft::{Mount, SandboxBuilder, SealedSmpInitrd};
+
+    fn smp_kernel_base() -> SandboxBuilder {
+        match std::env::var_os("HLUK_SMP_SYSCALL_KERNEL") {
+            Some(kernel) => SandboxBuilder::from_kernel(kernel).smp_cpl0_syscalls(true),
+            #[cfg(feature = "smp-embedded-guest")]
+            None => SandboxBuilder::from_embedded_smp_elf(),
+            #[cfg(not(feature = "smp-embedded-guest"))]
+            None => panic!(
+                "HLUK_SMP_SYSCALL_KERNEL must name the SMP elfloader \
+                 (or enable `smp-embedded-guest`)"
+            ),
+        }
+    }
+
+    fn py_rootfs() -> PathBuf {
+        if let Some(p) = std::env::var_os("HLUK_SMP_SYSCALL_ROOTFS") {
+            return PathBuf::from(p);
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "build-elfloader/python-rootfs.cpio",
+            "build-elfloader/python.cpio",
+        ] {
+            let candidate = root.join(rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        root.join("build-elfloader/python-rootfs.cpio")
+    }
+
+    fn roshare_bbm_bin_dir() -> &'static Path {
+        static BIN_DIR: OnceLock<PathBuf> = OnceLock::new();
+        BIN_DIR
+            .get_or_init(|| {
+                if let Some(existing) = std::env::var_os("HLUK_ROSHARE_BBM_BIN_DIR") {
+                    return PathBuf::from(existing);
+                }
+                let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+                let src = manifest_dir.join("tests/fixtures/smp/hl_roshare_bbm.rs");
+                let out_dir =
+                    std::env::temp_dir().join(format!("hluk-roshare-bbm-{}", std::process::id()));
+                std::fs::create_dir_all(&out_dir).unwrap();
+                let elf_path = out_dir.join("hl_roshare_bbm");
+                let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+
+                #[cfg(target_arch = "x86_64")]
+                let (musl_target, gnu_target) =
+                    ("x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu");
+                #[cfg(target_arch = "aarch64")]
+                let (musl_target, gnu_target) =
+                    ("aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu");
+
+                let musl_out = Command::new(&rustc)
+                    .current_dir(manifest_dir)
+                    .args([
+                        "--edition=2024",
+                        "-O",
+                        "-D",
+                        "warnings",
+                        "--target",
+                        musl_target,
+                        "-C",
+                        "linker=rust-lld",
+                        "-C",
+                        "link-self-contained=no",
+                        "-C",
+                        "panic=abort",
+                        "-C",
+                        "relocation-model=pie",
+                        "-C",
+                        "link-arg=-pie",
+                        "-C",
+                        "link-arg=--no-dynamic-linker",
+                        "-C",
+                        "link-arg=-z",
+                        "-C",
+                        "link-arg=norelro",
+                        "-C",
+                        "link-arg=-e_start",
+                        "-C",
+                        "strip=symbols",
+                    ])
+                    .arg(&src)
+                    .arg("-o")
+                    .arg(&elf_path)
+                    .output()
+                    .expect("invoke rustc for hl_roshare_bbm.rs (musl)");
+
+                if !musl_out.status.success() {
+                    let gnu_out = Command::new(&rustc)
+                        .current_dir(manifest_dir)
+                        .args([
+                            "--edition=2024",
+                            "-O",
+                            "-D",
+                            "warnings",
+                            "--target",
+                            gnu_target,
+                            "-C",
+                            "linker=rust-lld",
+                            "-C",
+                            "panic=abort",
+                            "-C",
+                            "relocation-model=pie",
+                            "-C",
+                            "link-arg=-pie",
+                            "-C",
+                            "link-arg=--no-dynamic-linker",
+                            "-C",
+                            "link-arg=-z",
+                            "-C",
+                            "link-arg=norelro",
+                            "-C",
+                            "link-arg=-e_start",
+                            "-C",
+                            "strip=symbols",
+                        ])
+                        .arg(&src)
+                        .arg("-o")
+                        .arg(&elf_path)
+                        .output()
+                        .expect("invoke rustc for hl_roshare_bbm.rs (gnu)");
+
+                    if !gnu_out.status.success() {
+                        #[cfg(target_os = "linux")]
+                        {
+                            let host_out = Command::new(&rustc)
+                                .current_dir(manifest_dir)
+                                .args([
+                                    "--edition=2024",
+                                    "-O",
+                                    "-D",
+                                    "warnings",
+                                    "-C",
+                                    "panic=abort",
+                                    "-C",
+                                    "relocation-model=pie",
+                                    "-C",
+                                    "link-arg=-nostdlib",
+                                    "-C",
+                                    "link-arg=-static-pie",
+                                    "-C",
+                                    "link-arg=-Wl,--no-dynamic-linker,-z,norelro,-e,_start",
+                                    "-C",
+                                    "strip=symbols",
+                                ])
+                                .arg(&src)
+                                .arg("-o")
+                                .arg(&elf_path)
+                                .output()
+                                .expect("invoke rustc for hl_roshare_bbm.rs (host)");
+                            assert!(
+                                host_out.status.success(),
+                                "failed to compile hl_roshare_bbm.rs ({musl_target}, {gnu_target}, and host):\nmusl:\n{}\ngnu:\n{}\nhost:\n{}",
+                                String::from_utf8_lossy(&musl_out.stderr),
+                                String::from_utf8_lossy(&gnu_out.stderr),
+                                String::from_utf8_lossy(&host_out.stderr),
+                            );
+                        }
+                        #[cfg(not(target_os = "linux"))]
+                        panic!(
+                            "failed to compile hl_roshare_bbm.rs: install rustup target \
+                             `{musl_target}` or `{gnu_target}` (or set HLUK_ROSHARE_BBM_BIN_DIR):\n\
+                             musl:\n{}\ngnu:\n{}",
+                            String::from_utf8_lossy(&musl_out.stderr),
+                            String::from_utf8_lossy(&gnu_out.stderr),
+                        );
+                    }
+                }
+                out_dir
+            })
+            .as_path()
+    }
+
+    /// Exercises 2 MiB `mmap_roshare` block mappings across `4` and `8` vCPUs
+    /// under concurrent sub-2 MiB `mprotect(PROT_WRITE)`, `madvise(MADV_DONTNEED)`,
+    /// and interior `munmap` splits (`pg_page_split` break-before-make +
+    /// `roshare_privatize` + cross-CPU TLB shootdowns) across both `8`
+    /// GIL-free `CLONE_THREAD` sibling threads (`MMAP_OWNER_MULTI`) and `4`
+    /// concurrent child processes (`single-CPU` owner).
+    #[tokio::test]
+    async fn smp_roshare_2mib_bbm_split_privatize_and_partial_unmap_stress() {
+        let rootfs = py_rootfs();
+        let sealed = SealedSmpInitrd::from_file(&rootfs).unwrap();
+        let bbm_dir = roshare_bbm_bin_dir();
+
+        for vcpus in [4u32, 8] {
+            let mut sb = smp_kernel_base()
+                .sealed_smp_initrd(sealed.clone())
+                .entry("/usr/local/bin/hl_pydriver")
+                .scratch_mb(384)
+                .vcpus(vcpus)
+                .mount(Mount::ro(bbm_dir, "/mnt/bbm"))
+                .echo_output(false)
+                .boot()
+                .unwrap();
+
+            let script = r#"
+import os, shutil, struct, subprocess
+
+PAGE = 4096
+NPAGES = (6 * 1024 * 1024) // PAGE
+
+def page_tag(pg):
+    return ((pg * 0x9E3779B97F4A7C15) ^ 0xD1B54A32D192ED03) & 0xFFFFFFFFFFFFFFFF
+
+path = "/tmp/roshare_6m.bin"
+with open(path, "wb") as f:
+    chunk = bytearray(PAGE)
+    for pg in range(NPAGES):
+        struct.pack_into("<QQ", chunk, 0, page_tag(pg), pg)
+        struct.pack_into("<Q", chunk, PAGE - 8, page_tag(pg) ^ 0x55AA55AA55AA55AA)
+        f.write(chunk)
+
+shutil.copyfile("/mnt/bbm/hl_roshare_bbm", "/tmp/hl_roshare_bbm")
+os.chmod("/tmp/hl_roshare_bbm", 0o755)
+
+# 1. Intra-process 8-thread CLONE_THREAD stress (`MMAP_OWNER_MULTI` cross-CPU shootdowns).
+mt = subprocess.run(["/tmp/hl_roshare_bbm"], timeout=30)
+assert mt.returncode == 0, f"multi-thread BBM exited with {mt.returncode}"
+
+# 2. 4 concurrent child processes (`MAP_ALIGNED` PIE + single-CPU owner BBM + exit teardown).
+procs = [subprocess.Popen(["/tmp/hl_roshare_bbm", str(i)]) for i in range(4)]
+for i, p in enumerate(procs):
+    rc = p.wait(timeout=30)
+    assert rc == 0, f"child {i} BBM exited with {rc}"
+
+# 3. Verify underlying shared ramfs file and cached roshare slice remain untouched.
+with open(path, "rb") as f:
+    for pg in (0, 17, 250, 512, 530, 1024, 1050, NPAGES - 1):
+        f.seek(pg * PAGE)
+        raw = f.read(PAGE)
+        w0, w1 = struct.unpack_from("<QQ", raw, 0)
+        wt = struct.unpack_from("<Q", raw, PAGE - 8)[0]
+        exp = page_tag(pg)
+        assert (w0, w1, wt) == (exp, pg, exp ^ 0x55AA55AA55AA55AA)
+
+os.unlink("/tmp/hl_roshare_bbm")
+os.unlink(path)
+print("ROSHARE_2MIB_BBM_OK")
+"#;
+
+            if let Err(e) = sb.run(script).await {
+                panic!(
+                    "vcpus={vcpus} roshare BBM stress failed ({e:?}): {}",
+                    sb.drain_output()
+                );
+            }
+            let out = sb.drain_output();
+            assert!(
+                out.contains("ROSHARE_2MIB_BBM_OK"),
+                "vcpus={vcpus} missing ROSHARE_2MIB_BBM_OK: {out:?}"
+            );
+        }
+    }
+
+    /// Exercises concurrent `ramfs` `pread` (`uk_ramfs_try_pread` / `rn_iolock`),
+    /// `open(O_TRUNC)` slice invalidation, `rename`/`replace` (`ramfs_lock`),
+    /// `unlink`, and `dentry_lookup`/`drele` (`dentry_hash_lock`) across `4`
+    /// and `8` vCPUs.
+    #[tokio::test]
+    async fn smp_ramfs_concurrent_pread_trunc_rename_unlink_dentry_stress() {
+        let rootfs = py_rootfs();
+        let sealed = SealedSmpInitrd::from_file(&rootfs).unwrap();
+
+        for vcpus in [4u32, 8] {
+            let mut sb = smp_kernel_base()
+                .sealed_smp_initrd(sealed.clone())
+                .entry("/usr/local/bin/hl_pydriver")
+                .scratch_mb(256)
+                .vcpus(vcpus)
+                .echo_output(false)
+                .boot()
+                .unwrap();
+
+            let script = r#"
+import mmap, os, shutil, threading
+
+ROOT = "/tmp/ramfs_v4_stress"
+os.makedirs(ROOT, exist_ok=True)
+SLOTS = 6
+BLOCK = 16384
+
+def make_payload(slot, gen):
+    byte = bytes([0x30 + ((slot * 7 + gen) % 64)])
+    return byte * (BLOCK * (1 + (gen % 3)))
+
+for s in range(SLOTS):
+    with open(f"{ROOT}/slot_{s}.dat", "wb") as f:
+        f.write(make_payload(s, 0))
+
+stop = threading.Event()
+errors = []
+barrier = threading.Barrier(8)
+
+def pread_and_mmap_reader(tid):
+    try:
+        barrier.wait()
+        ops = 0
+        while not stop.is_set() or ops < 300:
+            s = (tid + ops) % SLOTS
+            p = f"{ROOT}/slot_{s}.dat"
+            try:
+                fd = os.open(p, os.O_RDONLY)
+            except FileNotFoundError:
+                ops += 1
+                continue
+            try:
+                for off in (0, 4096, 8192, 16384):
+                    chunk = os.pread(fd, 4096, off)
+                    if chunk:
+                        b0 = chunk[0]
+                        if chunk != bytes([b0]) * len(chunk):
+                            if any(c < 0x30 or c >= 0x70 for c in chunk):
+                                raise AssertionError(f"corrupt pread byte in {p}@{off}: {chunk[:32]!r}")
+                st = os.fstat(fd)
+                if st.st_size >= 4096 and (ops % 4) == 0:
+                    try:
+                        mm = mmap.mmap(fd, 4096, mmap.MAP_PRIVATE, mmap.PROT_READ)
+                        sample = mm[:64]
+                        mm.close()
+                        # A concurrent O_TRUNC between fstat() and mmap() yields a zeroed
+                        # page past EOF; every non-zero byte must belong to [0x30, 0x70).
+                        if any(c != 0 and (c < 0x30 or c >= 0x70) for c in sample):
+                            raise AssertionError(f"corrupt mmap sample: {sample!r}")
+                    except ValueError:
+                        pass
+            finally:
+                os.close(fd)
+            ops += 1
+    except BaseException as exc:
+        errors.append(f"reader-{tid}: {exc!r}")
+
+def trunc_and_rename_writer(wid):
+    try:
+        barrier.wait()
+        for gen in range(1, 140):
+            s = (wid * 2 + gen) % SLOTS
+            target = f"{ROOT}/slot_{s}.dat"
+            payload = make_payload(s, gen)
+            if (gen % 2) == 0:
+                stage = f"{ROOT}/stage_{wid}_{gen}.tmp"
+                fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+                os.replace(stage, target)
+            else:
+                fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                try:
+                    os.write(fd, payload)
+                finally:
+                    os.close(fd)
+
+            eph = f"{ROOT}/eph_{wid}_{gen & 7}.tmp"
+            efd = os.open(eph, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+            os.write(efd, b"ok")
+            os.close(efd)
+            os.stat(eph)
+            try:
+                os.unlink(eph)
+            except FileNotFoundError:
+                pass
+    except BaseException as exc:
+        errors.append(f"writer-{wid}: {exc!r}")
+
+def dentry_lookup_churner(cid):
+    try:
+        barrier.wait()
+        n = 0
+        while not stop.is_set() or n < 400:
+            for s in range(SLOTS):
+                try:
+                    os.stat(f"{ROOT}/slot_{s}.dat")
+                except FileNotFoundError:
+                    pass
+            try:
+                os.stat(f"{ROOT}/nonexistent_{cid}_{n & 15}")
+            except FileNotFoundError:
+                pass
+            n += 1
+    except BaseException as exc:
+        errors.append(f"churner-{cid}: {exc!r}")
+
+writers = [threading.Thread(target=trunc_and_rename_writer, args=(w,)) for w in range(3)]
+readers = [threading.Thread(target=pread_and_mmap_reader, args=(r,)) for r in range(3)]
+churners = [threading.Thread(target=dentry_lookup_churner, args=(c,)) for c in range(2)]
+
+for t in writers + readers + churners:
+    t.start()
+for t in writers:
+    t.join()
+stop.set()
+for t in readers + churners:
+    t.join()
+
+assert not errors, f"ramfs v4 stress errors: {errors}"
+for s in range(SLOTS):
+    raw = open(f"{ROOT}/slot_{s}.dat", "rb").read()
+    assert len(raw) >= BLOCK and raw == bytes([raw[0]]) * len(raw)
+shutil.rmtree(ROOT)
+print("RAMFS_V4_STRESS_OK")
+"#;
+
+            if let Err(e) = sb.run(script).await {
+                panic!(
+                    "vcpus={vcpus} ramfs v4 stress failed ({e:?}): {}",
+                    sb.drain_output()
+                );
+            }
+            let out = sb.drain_output();
+            assert!(
+                out.contains("RAMFS_V4_STRESS_OK"),
+                "vcpus={vcpus} missing RAMFS_V4_STRESS_OK: {out:?}"
+            );
+        }
+    }
+}
