@@ -23,12 +23,12 @@ to one vCPU.
 - `smp-embedded-guest` (implies `smp`): embeds one verified SMP `elfloader` at
   build time, checked in `build.rs` against its pinned SHA-256 and byte length:
   - **Linux and Windows x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
-    (`2c2e2fba7d57e4c3e9fa3c019f8fd689eee08bd93069201f16d7aa2dd6fb026a`),
-    `SMP_CPL0_ELF_SIZE` (`1,052,632` bytes).
+    (`2fb978759ab8038215ecce3c1c20351c78a77de50c23e4f46c2cf9152fc85e3e`),
+    `SMP_CPL0_ELF_SIZE` (`1,060,824` bytes).
   - **macOS Apple Silicon (`HLUK_SMP_ARM64_ELF`, or `HLUK_SMP_CPL0_ELF`):**
     `SMP_ARM64_ELF_SHA256`
-    (`f03aeefa5fad48723497775e752bf1f1d158324bbba692d2c65812957da13c20`),
-    `SMP_ARM64_ELF_SIZE` (`1,229,448` bytes).
+    (`1a687664e529e12a01abddcd8d133d5aba407b9c0f8c3e779eabfcb6877a4e67`),
+    `SMP_ARM64_ELF_SIZE` (`1,229,464` bytes).
 
 ```sh
 # Linux x86-64 (KVM):

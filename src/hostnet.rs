@@ -5997,10 +5997,13 @@ mod loom_tests {
             let srv = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
             net.bind(srv, unspec(18080)).unwrap();
             net.listen(srv, 4).unwrap();
-            let host_addr = {
+            let (srv_handle, host_addr) = {
                 let sock = net.table.get(srv).unwrap();
                 let s = lock(&sock);
-                SocketAddr::try_from(net::getsockname(&s.handle).unwrap()).unwrap()
+                (
+                    std::sync::Arc::clone(&s.handle),
+                    SocketAddr::try_from(net::getsockname(&s.handle).unwrap()).unwrap(),
+                )
             };
             let raw_client = net::socket_with(
                 AddressFamily::INET,
@@ -6010,18 +6013,24 @@ mod loom_tests {
             )
             .unwrap();
             net::connect(&raw_client, &host_addr).unwrap();
+            assert_eq!(
+                rustix::event::poll(
+                    &mut [rustix::event::PollFd::new(&srv_handle, PollFlags::IN)],
+                    Some(&rustix::event::Timespec {
+                        tv_sec: 1,
+                        tv_nsec: 0,
+                    }),
+                )
+                .unwrap(),
+                1
+            );
+            drop(srv_handle);
             let cand = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
             let ephem = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
 
             let n_accept = net.clone();
             let t_accept = loom::thread::spawn(move || {
-                let (conn_fd, peer) = loop {
-                    match n_accept.accept(srv) {
-                        Ok(accepted) => break accepted,
-                        Err(errno::EAGAIN) => std::thread::yield_now(),
-                        Err(e) => panic!("unexpected accept error: {e}"),
-                    }
-                };
+                let (conn_fd, peer) = n_accept.accept(srv).unwrap();
                 assert!(peer.is_some());
                 conn_fd
             });
