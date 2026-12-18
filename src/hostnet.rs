@@ -250,16 +250,21 @@ impl AsyncSocket {
     }
 }
 
-#[derive(Clone)]
 struct NetworkWait(Weak<Net>, sync_prim::Arc<sync_prim::AtomicBool>);
 
-impl Drop for NetworkWait {
-    fn drop(&mut self) {
-        if self.1.swap(false, Ordering::AcqRel)
-            && let Some(net) = self.0.upgrade()
+impl NetworkWait {
+    fn release_parts(net: &Weak<Net>, active: &sync_prim::AtomicBool) {
+        if active.swap(false, Ordering::AcqRel)
+            && let Some(net) = net.upgrade()
         {
             net.async_waiting.store(false, Ordering::Release);
         }
+    }
+}
+
+impl Drop for NetworkWait {
+    fn drop(&mut self) {
+        Self::release_parts(&self.0, &self.1);
     }
 }
 
@@ -2228,10 +2233,12 @@ impl Net {
         };
         let submit_epoch = self.poll_epoch.load(Ordering::Acquire);
         let net_weak = wait.0.clone();
+        let err_active = wait.1.clone();
+        let cancel_net = wait.0.clone();
+        let cancel_active = wait.1.clone();
         let consumed: sync_prim::Arc<sync_prim::Mutex<Option<(i32, SocketRef, PollFlags)>>> =
             sync_prim::Arc::new(sync_prim::Mutex::new(None));
         let consumed_fut = consumed.clone();
-        let wait_err = wait.clone();
         let reply = async move {
             // Defer clearing `socket.interests` until `on_deliver`, gated on
             // `poll_epoch == submit_epoch`: if the guest cancelled this wait
@@ -2249,12 +2256,11 @@ impl Net {
                     Ok(int_reply(1))
                 }
                 Err(err) => {
-                    drop(wait_err);
+                    NetworkWait::release_parts(&net_weak, &err_active);
                     Err(err)
                 }
             }
         };
-        let wait_cancel = wait.clone();
         let on_deliver = move || {
             if let Some((fd, sock_ref, events)) =
                 consumed.lock().unwrap_or_else(|e| e.into_inner()).take()
@@ -2272,7 +2278,7 @@ impl Net {
         };
         match inbox.lock().unwrap().submit_tracked_reply(
             reply,
-            move || drop(wait_cancel),
+            move || NetworkWait::release_parts(&cancel_net, &cancel_active),
             on_deliver,
         ) {
             Ok(id) => crate::async_calls::pending_reply(id),
@@ -5649,6 +5655,8 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_harvested_net_wait_restores_unprobed_interest_for_successor_wait() {
+        use crate::async_calls::ReactorStep;
+
         let net = open_net();
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
@@ -5656,24 +5664,47 @@ mod tests {
         let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
 
-        // Round 1: `net_poll` sees no data and arms `POLLIN`; `net_wait_async` #1 starts.
+        let harvest_ready = || async {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let step = poll_fn(|cx| Poll::Ready(engine.poll_reactor_step(cx))).await;
+                if matches!(step, ReactorStep::SignalNeeded(_)) {
+                    return step;
+                }
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "timed out waiting for reactor to harvest ready net_wait_async: last={step:?}"
+                );
+            }
+        };
+
+        // Round 1: `net_poll` sees no data and arms `POLLIN`; `net_wait_async` #1 starts
+        // and registers `fd`'s `AsyncSocket` with the reactor (`Pending`).
         assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
         let first = net.wait_reply(&engine.inbox);
         assert_eq!(first[0], 2);
         let id1 = u64::from_le_bytes(first[1..].try_into().unwrap());
+        assert_eq!(
+            poll_fn(|cx| Poll::Ready(engine.poll_reactor_step(cx))).await,
+            ReactorStep::Pending
+        );
 
         // Guest locally interrupts Round 1 (`cancel(id1)` still buffered in guest batch)
         // and runs Round 2's synchronous `net_poll` BEFORE peer sends.
         assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
 
-        // Peer sends data; concurrent `SmpReactor` harvests `id1` into `ready_queue`!
+        // Peer sends data; concurrent `SmpReactor` harvests `id1` into `ready_queue`
+        // while keeping `net.async_waiting == true` until `on_cancel` / `on_deliver`!
         peer.send_to(b"hello", net.local_addr(fd).unwrap()).unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let _ = poll_fn(|cx| Poll::Ready(engine.poll_reactor_step(cx))).await;
+        let step1 = harvest_ready().await;
+        assert!(matches!(step1, ReactorStep::SignalNeeded(_)));
         assert!(net.async_waiting.load(Ordering::Acquire));
+        assert!(!net.needs_async_wait());
+        assert_eq!(net.wait_reply(&engine.inbox), int_reply(-errno::EBUSY));
 
         // Guest flushes `[cancel(id1), net_wait_async #2]`: `id1`'s `on_cancel` must
-        // restore `POLLIN` (`poll_seq` unchanged since harvest) so #2 arms and wakes!
+        // clear `async_waiting` and preserve `POLLIN` so #2 arms and wakes!
         crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id1);
         assert!(!net.async_waiting.load(Ordering::Acquire));
         assert!(net.has_waitable(), "POLLIN interest must be restored");
@@ -5687,6 +5718,7 @@ mod tests {
                 .unwrap(),
             Wake::Calls
         );
+        assert!(net.async_waiting.load(Ordering::Acquire));
         engine.delivered();
         assert!(!net.async_waiting.load(Ordering::Acquire));
         assert!(
@@ -5700,12 +5732,20 @@ mod tests {
         assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
         let third = net.wait_reply(&engine.inbox);
         assert_eq!(third[0], 2);
+        assert_eq!(
+            poll_fn(|cx| Poll::Ready(engine.poll_reactor_step(cx))).await,
+            ReactorStep::Pending
+        );
         // Newer `net_poll` advances `poll_epoch` before data arrives and `id3` wakes:
         assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
         peer.send_to(b"world", net.local_addr(fd).unwrap()).unwrap();
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        let _ = poll_fn(|cx| Poll::Ready(engine.poll_reactor_step(cx))).await;
+        let step3 = harvest_ready().await;
+        assert!(matches!(step3, ReactorStep::SignalNeeded(_)));
+        assert!(net.async_waiting.load(Ordering::Acquire));
+        assert!(!net.needs_async_wait());
+
         assert!(!engine.poll_host_call().unwrap().is_empty());
+        assert!(!net.async_waiting.load(Ordering::Acquire));
         assert!(
             net.has_waitable(),
             "superseded on_deliver (poll_epoch != submit_epoch) must preserve newer net_poll interest"
