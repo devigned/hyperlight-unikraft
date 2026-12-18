@@ -27,6 +27,8 @@ pub const EBADF: i32 = 9;
 pub const EAGAIN: i32 = 11;
 pub const ENOMEM: i32 = 12;
 pub const EACCES: i32 = 13;
+#[cfg(any(not(loom), windows))]
+pub const EFAULT: i32 = 14;
 pub const EBUSY: i32 = 16;
 pub const EEXIST: i32 = 17;
 pub const EXDEV: i32 = 18;
@@ -43,6 +45,7 @@ pub const EMLINK: i32 = 31;
 pub const EPIPE: i32 = 32;
 pub const EDEADLK: i32 = 35;
 pub const ENOTEMPTY: i32 = 39;
+pub const EPROTO: i32 = 71;
 pub const EOVERFLOW: i32 = 75;
 pub const ENOPROTOOPT: i32 = 92;
 pub const EPROTONOSUPPORT: i32 = 93;
@@ -84,8 +87,6 @@ pub const ETIME: i32 = 62;
 #[cfg(target_vendor = "apple")]
 pub const EREMOTE: i32 = 66;
 #[cfg(target_vendor = "apple")]
-pub const EPROTO: i32 = 71;
-#[cfg(target_vendor = "apple")]
 pub const EBADMSG: i32 = 74;
 #[cfg(target_vendor = "apple")]
 pub const EUSERS: i32 = 87;
@@ -99,8 +100,6 @@ pub const EOWNERDEAD: i32 = 130;
 pub const ENOTRECOVERABLE: i32 = 131;
 #[cfg(windows)]
 pub const EPERM: i32 = 1;
-#[cfg(windows)]
-pub const EFAULT: i32 = 14;
 pub const ENAMETOOLONG: i32 = 36;
 #[cfg(any(windows, target_vendor = "apple"))]
 pub const ELOOP: i32 = 40;

@@ -276,20 +276,20 @@ mod tests {
             .call("net_poll", vec![VecBytes(poll.clone()), Int(0)])
             .unwrap();
         assert!(!calls.net_wait(Duration::ZERO).unwrap());
-        assert!(calls.pending.lock().unwrap().is_pending());
+        assert!(calls.pending.is_pending());
 
         let peer = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         peer.send_to(b"ready", ("127.0.0.1", port)).unwrap();
         assert!(calls.net_wait(Duration::from_secs(1)).unwrap());
-        assert!(!calls.pending.lock().unwrap().is_pending());
+        assert!(!calls.pending.is_pending());
         calls.call("net_recvfrom", vec![Int(fd), Int(64)]).unwrap();
         calls
             .call("net_poll", vec![VecBytes(poll), Int(0)])
             .unwrap();
         assert!(!calls.net_wait(Duration::ZERO).unwrap());
-        assert!(calls.pending.lock().unwrap().is_pending());
+        assert!(calls.pending.is_pending());
         calls.net_reset();
-        assert!(!calls.pending.lock().unwrap().is_pending());
+        assert!(!calls.pending.is_pending());
         assert!(!calls.net_wait(Duration::ZERO).unwrap());
     }
 }

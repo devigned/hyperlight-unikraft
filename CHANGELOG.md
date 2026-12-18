@@ -81,6 +81,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reuses sole tables across `execve` on clean APs, serializes pipes with a
   spinlock and edge-gated `POLLOUT`, and fences signal delivery against blocking
   polls and sleeps.
+- Per-socket `68 KiB` `HostSockRing` TCP stream rings, opportunistic `2 MiB`
+  anonymous THP, and paravirtualized spin/steal-time hints (`SNAPSHOT_CONTRACT`
+  bumped to 18; `PausedMachine` format version bumped to 2): connected non-DNS
+  TCP stream sockets lazily bind a `17`-page user-scratch ring
+  (`net_stream_ring_bind`, `net_stream_ring_unbind`, `net_stream_kick` backed by
+  `UserScratchHandle` and `with_stopped_user_scratch`) pumped concurrently by
+  `"hl-smp-reactor"` (`0xf4` PV IRQ wakeups, `host_rx_parked` full-window
+  backpressure, and synchronous unbind/close detach) and between steps on 1-vCPU;
+  Unikraft faults opportunistic `2 MiB` frames on `MADV_HUGEPAGE`, `MAP_SHARED`,
+  and `>= 4 MiB` anonymous VMAs and yields contended spinlocks via KVM
+  `MSR_KVM_STEAL_TIME` + `KVM_HC_SCHED_YIELD` and MSHV
+  `HvCallNotifyLongSpinWait`.
 
 ## [v0.22.0]
 

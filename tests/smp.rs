@@ -1260,19 +1260,19 @@ mod stopped_machine_litmus {
             );
         }
 
-        // Source remains healthy after preflight refusal. Unikraft's
-        // `hostsock_wait_loop` holds a transient `hs_snapshot` reference across
-        // its queued `net_poll`, so the quiescence guard keeps refusing after
-        // `sock.close()` until bounded idle `step()` turns retire `net_poll`,
-        // `net_close`, and the waiter's final `net_wait` park.
+        // Source remains healthy after preflight refusal. If Unikraft's
+        // `hostsock_wait_loop` still holds a transient `hs_snapshot` reference
+        // when `run(...)` yields, the quiescence guard keeps refusing until
+        // bounded idle `step()` turns retire `net_poll`, `net_close`, and the
+        // waiter's final `net_wait` park; if `hl-smp-reactor` already retired
+        // them during `run(...)`, the sandbox is immediately quiesced.
         sb.run("sock.close(); state += 1").await.unwrap();
-        assert!(!sb.is_external_resources_quiesced());
-        assert!(matches!(
-            sb.move_kvm_smp().unwrap_err(),
-            Error::Hyperlight(HyperlightError::InvalidPausedMachine { .. })
-        ));
         let mut drain_steps = 0usize;
         while !sb.is_external_resources_quiesced() {
+            assert!(matches!(
+                sb.move_kvm_smp().unwrap_err(),
+                Error::Hyperlight(HyperlightError::InvalidPausedMachine { .. })
+            ));
             assert!(
                 drain_steps < 6,
                 "hostsock waiter did not quiesce after {drain_steps} steps"
@@ -1280,7 +1280,58 @@ mod stopped_machine_litmus {
             assert_eq!(sb.step().await.unwrap(), Yield::Blocked { until: None });
             drain_steps += 1;
         }
-        assert!(drain_steps >= 1);
+        sb.move_kvm_smp().unwrap();
+
+        // Also verify a bound TCP `HostSockRing` blocks `move_kvm_smp` and
+        // `pause_kvm_smp` while open, then permits both once closed.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accept_thr = std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut ping = [0u8; 4];
+            peer.read_exact(&mut ping).unwrap();
+            assert_eq!(&ping, b"ping");
+            peer.write_all(b"pong").unwrap();
+            peer
+        });
+        sb.run(format!(
+            "tcp_s = socket.create_connection(('127.0.0.1', {port}))\n\
+             tcp_s.sendall(b'ping')\n\
+             assert tcp_s.recv(4) == b'pong'\n\
+             state += 1"
+        ))
+        .await
+        .unwrap();
+        let peer = accept_thr.join().unwrap();
+        assert!(!sb.is_external_resources_quiesced());
+        for err in [
+            sb.move_kvm_smp().unwrap_err(),
+            sb.pause_kvm_smp().unwrap_err(),
+        ] {
+            assert!(
+                matches!(
+                    err,
+                    Error::Hyperlight(HyperlightError::InvalidPausedMachine { .. })
+                ),
+                "expected HostSockRing quiescence refusal, got: {err:?}"
+            );
+        }
+        drop(peer);
+        sb.run("tcp_s.close(); state += 1").await.unwrap();
+        let mut ring_drain_steps = 0usize;
+        while !sb.is_external_resources_quiesced() {
+            assert!(matches!(
+                sb.move_kvm_smp().unwrap_err(),
+                Error::Hyperlight(HyperlightError::InvalidPausedMachine { .. })
+            ));
+            assert!(
+                ring_drain_steps < 6,
+                "HostSockRing socket did not quiesce after {ring_drain_steps} steps"
+            );
+            assert_eq!(sb.step().await.unwrap(), Yield::Blocked { until: None });
+            ring_drain_steps += 1;
+        }
         sb.move_kvm_smp().unwrap();
 
         let paused = sb.pause_kvm_smp().unwrap();
@@ -1290,7 +1341,7 @@ mod stopped_machine_litmus {
             .await
             .unwrap();
         let out = sb.drain_output();
-        assert!(out.contains("state=102:ok"), "{out:?}");
+        assert!(out.contains("state=104:ok"), "{out:?}");
     }
 
     async fn run_native_litmus_1_mmap_dontneed_moves(iters: usize) {
@@ -2570,6 +2621,235 @@ print(f"BSP_PARK_0XF4_OK r1={{r1}} r2={{r2}} pkt={{pkt}} ap_rounds={{ap_rounds[0
             "no inter-step step/step_async entry should occur when 0xf4 drains mid-epoch:\n{report}"
         );
         assert!(sb.is_external_resources_quiesced());
+    }
+
+    /// End-to-end 8-vCPU `HostSockRing` qualification: 8 concurrent TCP client
+    /// threads performing synchronous echo roundtrips, pipelined bursts,
+    /// `> 32 KiB` (`96 KiB`) full-ring backpressure (`host_rx_parked` re-arm),
+    /// and `shutdown(SHUT_WR)` half-closes, verifying `HostSockRing` binds on
+    /// every connection, eliminates `net_send`/`net_recvfrom`, slashes
+    /// `VirtqNotify` exits by `> 80%`, and quiesces cleanly on close.
+    #[tokio::test]
+    async fn smp_8vcpu_hostsock_stream_ring_concurrent_pipeline_and_backpressure() {
+        use std::io::{Read, Write};
+        use std::net::{Shutdown, TcpListener};
+
+        fn profile_host_count(report: &str, func: &str) -> u64 {
+            let prefix = format!("host {func}");
+            report
+                .lines()
+                .find_map(|line| {
+                    let rest = line.strip_prefix(&prefix)?;
+                    if !rest.starts_with(' ') {
+                        return None;
+                    }
+                    rest.split_whitespace().next()?.parse::<u64>().ok()
+                })
+                .unwrap_or(0)
+        }
+
+        let py_rootfs = env_path(
+            "HLUK_SMP_SYSCALL_ROOTFS",
+            &[
+                "build-elfloader/python-rootfs.cpio",
+                "build-elfloader/python.cpio",
+            ],
+        );
+        let py_sealed = SealedSmpInitrd::from_file(&py_rootfs).unwrap();
+
+        let workers = 8usize;
+        let sync_rounds = 24usize;
+        let pipe_frames = 450usize;
+        let bulk_len = 96 * 1024usize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut conn_threads = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                let (mut conn, _) = listener.accept().unwrap();
+                conn.set_nodelay(true).unwrap();
+                conn.set_read_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+                conn.set_write_timeout(Some(Duration::from_secs(20)))
+                    .unwrap();
+                conn_threads.push(thread::spawn(move || {
+                    let mut frame = [0u8; 16];
+                    for i in 0..sync_rounds {
+                        conn.read_exact(&mut frame).unwrap();
+                        assert_eq!(&frame[..4], &(i as u32).to_le_bytes());
+                        conn.write_all(&frame).unwrap();
+                    }
+
+                    let mut burst = vec![0u8; pipe_frames * 64];
+                    conn.read_exact(&mut burst).unwrap();
+                    conn.write_all(&burst).unwrap();
+
+                    let server_bulk: Vec<u8> =
+                        (0..bulk_len).map(|i| ((i * 19 + 3) % 251) as u8).collect();
+                    let write_bulk = server_bulk.clone();
+                    let mut reader = conn.try_clone().unwrap();
+                    let writer = thread::spawn(move || {
+                        conn.write_all(&write_bulk).unwrap();
+                        conn
+                    });
+                    let mut echoed = vec![0u8; bulk_len];
+                    reader.read_exact(&mut echoed).unwrap();
+                    assert_eq!(echoed, server_bulk);
+                    let mut conn = writer.join().unwrap();
+
+                    let mut fin_tag = Vec::new();
+                    conn.read_to_end(&mut fin_tag).unwrap();
+                    assert_eq!(fin_tag, b"SMP-GUEST-FIN");
+                    conn.write_all(b"SMP-HOST-ACK").unwrap();
+                    conn.shutdown(Shutdown::Write).unwrap();
+                }));
+            }
+            for h in conn_threads {
+                h.join().unwrap();
+            }
+        });
+
+        let mut sb = smp_kernel_base()
+            .sealed_smp_initrd(py_sealed)
+            .entry("/usr/local/bin/hl_pydriver")
+            .scratch_mb(384)
+            .vcpus(8)
+            .network(NetworkPolicy::AllowAll)
+            .profile(true)
+            .echo_output(false)
+            .boot()
+            .unwrap();
+
+        sb.run("import os, socket, struct, subprocess, sys")
+            .await
+            .unwrap();
+        sb.profile().reset();
+        let before = sb.smp_exit_stats().unwrap();
+
+        sb.run(format!(
+            r#"
+import subprocess, sys
+
+WORKER_CODE = r'''
+import socket, struct, sys
+
+tid = int(sys.argv[1])
+SYNC_ROUNDS = {sync_rounds}
+PIPE_FRAMES = {pipe_frames}
+BULK_LEN = {bulk_len}
+
+def recv_exact(s, n):
+    chunks = []
+    rem = n
+    while rem > 0:
+        b = s.recv(rem)
+        if not b:
+            raise AssertionError(f"early EOF ({{rem}} remaining)")
+        chunks.append(b)
+        rem -= len(b)
+    return b"".join(chunks)
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+s.connect(("127.0.0.1", {host_port}))
+
+tag = f"w{{tid:02d}}-echo-64b".encode()[:12].ljust(12, b"_")
+for i in range(SYNC_ROUNDS):
+    msg = struct.pack("<I12s", i, tag)
+    s.sendall(msg)
+    got = recv_exact(s, 16)
+    assert got == msg, (tid, i, got)
+
+frames = [struct.pack("<I60s", i, bytes([0x41 + (tid & 15)]) * 60) for i in range(PIPE_FRAMES)]
+for f in frames:
+    s.sendall(f)
+for f in frames:
+    assert recv_exact(s, 64) == f
+
+rem = BULK_LEN
+while rem > 0:
+    chunk = s.recv(min(8192, rem))
+    assert chunk
+    s.sendall(chunk)
+    rem -= len(chunk)
+
+s.sendall(b"SMP-GUEST-FIN")
+s.shutdown(socket.SHUT_WR)
+tail = []
+while True:
+    b = s.recv(64)
+    if not b:
+        break
+    tail.append(b)
+assert b"".join(tail) == b"SMP-HOST-ACK"
+s.close()
+'''
+
+procs = [subprocess.Popen([sys.executable, "-S", "-c", WORKER_CODE, str(t)]) for t in range({workers})]
+for t, p in enumerate(procs):
+    rc = p.wait(timeout=30)
+    assert rc == 0, f"worker {{t}} failed with {{rc}}"
+print("SMP_8V_HOSTSOCK_RING_OK", flush=True)
+"#
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("8-vCPU HostSockRing failed ({e:?}): {}", sb.drain_output()));
+
+        server.join().unwrap();
+        let after = sb.smp_exit_stats().unwrap();
+        let delta = after - before;
+        let out = sb.drain_output();
+        let report = sb.profile().report();
+        assert!(
+            out.contains("SMP_8V_HOSTSOCK_RING_OK"),
+            "unexpected guest output: {out:?}\n{report}"
+        );
+
+        let binds = profile_host_count(&report, "net_stream_ring_bind");
+        let unbinds = profile_host_count(&report, "net_stream_ring_unbind");
+        let legacy_io =
+            profile_host_count(&report, "net_send") + profile_host_count(&report, "net_recvfrom");
+        assert_eq!(
+            binds, workers as u64,
+            "expected {workers} HostSockRing binds on 8-vCPU:\n{report}"
+        );
+        assert_eq!(
+            unbinds, workers as u64,
+            "expected {workers} HostSockRing unbinds on close:\n{report}"
+        );
+        assert_eq!(
+            legacy_io, 0,
+            "expected 0 legacy net_send/net_recvfrom calls:\n{report}"
+        );
+
+        // Baseline without HostSockRing: `8 * (150 + 128) * 2 = 4,448` send/recv
+        // VirtqNotify exits + `8 * 96 KiB` bulk transfers (`>= 4,600` VirtqNotify exits).
+        let baseline_virtq_exits = (workers * (sync_rounds + pipe_frames) * 2 + 160) as u64;
+        let reduction_pct =
+            100.0 * (1.0 - (delta.virtq_notify_exits as f64 / baseline_virtq_exits as f64));
+        println!(
+            "SMP_8V_HOSTSOCK_RING_STATS: virtq_notify_exits={} baseline>={baseline_virtq_exits} reduction={reduction_pct:.1}% kicks={}",
+            delta.virtq_notify_exits,
+            profile_host_count(&report, "net_stream_kick"),
+        );
+        assert!(
+            delta.virtq_notify_exits * 5 < baseline_virtq_exits,
+            "expected >80% VirtqNotify exit reduction via HostSockRing: \
+             actual={} vs baseline>={baseline_virtq_exits} (delta={delta:?})\n{report}",
+            delta.virtq_notify_exits
+        );
+
+        for _ in 0..8 {
+            if sb.is_external_resources_quiesced() {
+                break;
+            }
+            let _ = sb.step().await;
+        }
+        assert!(
+            sb.is_external_resources_quiesced(),
+            "all 8 sockets and StreamRings must be quiesced after close"
+        );
     }
 }
 

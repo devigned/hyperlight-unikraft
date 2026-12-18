@@ -200,6 +200,15 @@ for _ in clients:
     readers.append(t)
 for t in clients + readers: t.join()
 listener.close()
+u_rx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+u_rx.bind(('127.0.0.1', 0))
+u_port = u_rx.getsockname()[1]
+u_tx = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for tag in (b'u0', b'u1', b'u2', b'u3'):
+    u_tx.sendto(tag, ('127.0.0.1', u_port))
+    assert u_rx.recv(16) == tag
+u_tx.close()
+u_rx.close()
 assert not errors, errors
 assert sorted(results) == [65, 66, 67, 68], results
 print('socket batches ok')
@@ -209,6 +218,10 @@ print('socket batches ok')
         .unwrap();
     assert!(sandbox.drain_output().contains("socket batches ok"));
     let report = sandbox.profile().report();
+    assert!(
+        report.contains("host net_stream_ring_bind "),
+        "TCP streams must bind HostSockRing:\n{report}"
+    );
     for name in [
         "net_socket",
         "net_bind",
@@ -808,4 +821,231 @@ async fn redirected_listener_serves_from_every_restore() {
     sandbox.restore(snapshot).unwrap();
     serve(&mut sandbox, port).await;
     drop(taken);
+}
+
+fn profile_host_count(report: &str, func: &str) -> u64 {
+    let prefix = format!("host {func}");
+    report
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix(&prefix)?;
+            if !rest.starts_with(' ') {
+                return None;
+            }
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn hostsock_stream_ring_1vcpu_pipeline_backpressure_shutdown_and_snapshot_restore() {
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener};
+
+    fn spawn_stream_peer(rounds: usize, bulk_len: usize) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            conn.set_nodelay(true).unwrap();
+            conn.set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            conn.set_write_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+
+            // 1. Synchronous request-response echo roundtrips.
+            let mut frame = [0u8; 16];
+            for i in 0..rounds {
+                conn.read_exact(&mut frame).unwrap();
+                assert_eq!(&frame[..4], &(i as u32).to_le_bytes());
+                conn.write_all(&frame).unwrap();
+            }
+
+            // 2. Pipelined burst (400 * 64-byte individual frames).
+            let mut burst = vec![0u8; 400 * 64];
+            conn.read_exact(&mut burst).unwrap();
+            conn.write_all(&burst).unwrap();
+
+            // 3. > 32 KiB inbound + outbound backpressure transfer.
+            let server_bulk: Vec<u8> = (0..bulk_len).map(|i| ((i * 13 + 7) % 251) as u8).collect();
+            let write_bulk = server_bulk.clone();
+            let mut reader = conn.try_clone().unwrap();
+            let writer = std::thread::spawn(move || {
+                conn.write_all(&write_bulk).unwrap();
+                conn
+            });
+            let mut echoed = vec![0u8; bulk_len];
+            reader.read_exact(&mut echoed).unwrap();
+            assert_eq!(echoed, server_bulk);
+            let mut conn = writer.join().unwrap();
+
+            // 4. Guest `shutdown(SHUT_WR)` half-close -> server reads to EOF and sends ACK.
+            let mut tail = Vec::new();
+            conn.read_to_end(&mut tail).unwrap();
+            assert_eq!(tail, b"GUEST-FIN");
+            conn.write_all(b"HOST-EOF-ACK").unwrap();
+            conn.shutdown(Shutdown::Write).unwrap();
+        });
+        (port, handle)
+    }
+
+    let guest_script = |port: u16, rounds: usize, bulk_len: usize| {
+        format!(
+            r#"
+import socket, struct
+
+def recv_exact(s, n):
+    chunks = []
+    rem = n
+    while rem > 0:
+        b = s.recv(rem)
+        assert b, f"unexpected EOF with {{rem}} bytes remaining"
+        chunks.append(b)
+        rem -= len(b)
+    return b"".join(chunks)
+
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+s.connect(("127.0.0.1", {port}))
+
+for i in range({rounds}):
+    msg = struct.pack("<I12s", i, b"ring-echo-1v")
+    s.sendall(msg)
+    got = recv_exact(s, 16)
+    assert got == msg, (i, got)
+
+for i in range(400):
+    s.sendall(struct.pack("<I60s", i, b"P" * 60))
+for i in range(400):
+    exp = struct.pack("<I60s", i, b"P" * 60)
+    assert recv_exact(s, 64) == exp
+
+# Drain and echo `> 32 KiB` (`{bulk_len}` B) across full-ring backpressure.
+rem = {bulk_len}
+total = 0
+while rem > 0:
+    chunk = s.recv(min(8192, rem))
+    assert chunk
+    s.sendall(chunk)
+    total += len(chunk)
+    rem -= len(chunk)
+assert total == {bulk_len}
+
+s.sendall(b"GUEST-FIN")
+s.shutdown(socket.SHUT_WR)
+ack = []
+while True:
+    b = s.recv(64)
+    if not b:
+        break
+    ack.append(b)
+assert b"".join(ack) == b"HOST-EOF-ACK"
+s.close()
+print("RING_1V_OK", flush=True)
+"#
+        )
+    };
+
+    let mut sandbox = SandboxBuilder::from_initrd(require_rootfs("python"))
+        .scratch_mb(256)
+        .network(NetworkPolicy::AllowAll)
+        .profile(true)
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    sandbox.run("import socket, struct").await.unwrap();
+    sandbox.profile().reset();
+
+    let rounds = 32usize;
+    let bulk_len = 96 * 1024usize;
+    let (port1, peer1) = spawn_stream_peer(rounds, bulk_len);
+    sandbox
+        .run(guest_script(port1, rounds, bulk_len))
+        .await
+        .unwrap_or_else(|e| {
+            panic!(
+                "1v HostSockRing failed ({e:?}):\nstdout: {}\nstderr: {}\n{}",
+                sandbox.drain_output(),
+                sandbox.take_stderr().text,
+                sandbox.profile().report()
+            )
+        });
+    peer1.join().unwrap();
+    assert!(sandbox.drain_output().contains("RING_1V_OK"));
+
+    let report1 = sandbox.profile().report();
+    assert_eq!(
+        profile_host_count(&report1, "net_stream_ring_bind"),
+        1,
+        "expected HostSockRing bind on 1-vCPU:\n{report1}"
+    );
+    assert_eq!(
+        profile_host_count(&report1, "net_stream_ring_unbind"),
+        1,
+        "expected HostSockRing unbind on close:\n{report1}"
+    );
+    assert_eq!(
+        profile_host_count(&report1, "net_send")
+            + profile_host_count(&report1, "net_send_async")
+            + profile_host_count(&report1, "net_recvfrom"),
+        0,
+        "all TCP stream bytes must flow through HostSockRing:\n{report1}"
+    );
+    let ring_exits = profile_host_count(&report1, "net_stream_ring_bind")
+        + profile_host_count(&report1, "net_stream_ring_unbind")
+        + profile_host_count(&report1, "net_stream_kick")
+        + profile_host_count(&report1, "net_poll");
+    // Without HostSockRing, 32 sync + 400 pipelined 64B sends/recvs + 96 KiB
+    // bulk requires >= 880 `net_send`/`net_recvfrom` exits.
+    let baseline_exits = ((rounds + 400) as u64) * 2 + 24;
+    assert!(
+        ring_exits * 5 < baseline_exits,
+        "expected >80% stream exit reduction on 1-vCPU: ring_exits={ring_exits} vs baseline={baseline_exits}\n{report1}"
+    );
+
+    // Snapshot after socket close, then verify both in-place `restore()` (`scratch_mem`
+    // swap -> `UserScratchHandle` rebind) and fresh `from_snapshot()` boot!
+    let snapshot = sandbox.snapshot().unwrap();
+    sandbox.restore(snapshot.clone()).unwrap();
+    sandbox.profile().reset();
+
+    let (port2, peer2) = spawn_stream_peer(64, 64 * 1024);
+    sandbox
+        .run(guest_script(port2, 64, 64 * 1024))
+        .await
+        .unwrap();
+    peer2.join().unwrap();
+    assert!(sandbox.drain_output().contains("RING_1V_OK"));
+    let report2 = sandbox.profile().report();
+    assert_eq!(
+        profile_host_count(&report2, "net_stream_ring_bind"),
+        1,
+        "in-place Snapshot::restore must rebind UserScratchHandle cleanly:\n{report2}"
+    );
+    assert_eq!(
+        profile_host_count(&report2, "net_send") + profile_host_count(&report2, "net_recvfrom"),
+        0,
+        "{report2}"
+    );
+
+    let mut from_snap = SandboxBuilder::from_snapshot(snapshot)
+        .network(NetworkPolicy::AllowAll)
+        .profile(true)
+        .echo_output(false)
+        .boot()
+        .unwrap();
+    from_snap.profile().reset();
+    let (port3, peer3) = spawn_stream_peer(64, 64 * 1024);
+    from_snap
+        .run(guest_script(port3, 64, 64 * 1024))
+        .await
+        .unwrap();
+    peer3.join().unwrap();
+    assert!(from_snap.drain_output().contains("RING_1V_OK"));
+    let report3 = from_snap.profile().report();
+    assert_eq!(profile_host_count(&report3, "net_stream_ring_bind"), 1);
+    assert_eq!(
+        profile_host_count(&report3, "net_send") + profile_host_count(&report3, "net_recvfrom"),
+        0
+    );
 }

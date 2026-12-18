@@ -570,11 +570,11 @@ mod gdb_tests {
         }
         #[cfg(target_arch = "aarch64")]
         {
-            0xe460
+            0xe600
         }
         #[cfg(target_arch = "x86_64")]
         {
-            0x120b0
+            0x122f0
         }
     }
 

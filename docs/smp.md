@@ -23,12 +23,12 @@ to one vCPU.
 - `smp-embedded-guest` (implies `smp`): embeds one verified SMP `elfloader` at
   build time, checked in `build.rs` against its pinned SHA-256 and byte length:
   - **Linux and Windows x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
-    (`f41b929b7ac984af330543880c99f13e51ca029de1cd80afa5ae2421f22677e1`),
-    `SMP_CPL0_ELF_SIZE` (`1,060,824` bytes).
+    (`b339c1829f51adf4cd5a01e1066ccd03e2cd0d44161fc888e79bdc2d3561dd5f`),
+    `SMP_CPL0_ELF_SIZE` (`1,109,976` bytes).
   - **macOS Apple Silicon (`HLUK_SMP_ARM64_ELF`, or `HLUK_SMP_CPL0_ELF`):**
     `SMP_ARM64_ELF_SHA256`
-    (`1a687664e529e12a01abddcd8d133d5aba407b9c0f8c3e779eabfcb6877a4e67`),
-    `SMP_ARM64_ELF_SIZE` (`1,229,464` bytes).
+    (`cca108ba32f0a22d6137c0bc33e10d5d6d9d79e0a3f3d9091cd8e3bbf97d8258`),
+    `SMP_ARM64_ELF_SIZE` (`1,268,728` bytes).
 
 ```sh
 # Linux x86-64 (KVM):
@@ -101,7 +101,10 @@ Two guest boot modes exist at `2..=8` vCPUs:
   cached `2 MiB` and `4 KiB` physical frames (`mmap_roshare_ops`) and use
   break-before-make invalidation and TLB flushes when sub-`2 MiB`
   `mprotect(PROT_WRITE)`, `madvise(MADV_DONTNEED)`, or `munmap` operations split
-  a large leaf.  Under `vmem_lock(vas)`, `uk_vma_check_owner` refuses (`-EPERM`,
+  a large leaf; SMP anonymous VMAs (`MADV_HUGEPAGE`, `MAP_SHARED`, and private
+  anonymous mappings `>= 4 MiB`) opportunistically fault `2 MiB` frames outside
+  `pt->sync.lock` and fall back cleanly to `4 KiB` pages when fragmented.  Under
+  `vmem_lock(vas)`, `uk_vma_check_owner` refuses (`-EPERM`,
   or `-ENOMEM` on `mremap` grow) any user `munmap`, anonymous or file-backed
   `MAP_FIXED`, `mprotect`, `mremap` shrink, or `madvise` overlapping another
   process's VMA.
@@ -139,22 +142,28 @@ Two guest boot modes exist at `2..=8` vCPUs:
   `AppSandbox::smp_exit_stats(&self) -> Result<KvmSmpExitStats>` returns
   cumulative host-call, per-action VM exit, IPI/SGI, coalesced-wake, and
   dormant-AP epoch counters (`Sub` yields interval deltas).
-- **`hostnet`:** `SocketTable` uses an `RwLock` over the descriptor map and a
-  per-socket `Mutex<Socket>`, so operations on distinct sockets proceed
-  concurrently across vCPUs.  `Socket::handle` wraps an `Arc<OwnedFd>` so
-  `net_poll` clones an `Arc` and probes descriptors outside socket locks with
-  zero `dup`/`close` syscalls while dropping stale readiness updates via
-  per-socket `poll_seq`.
+- **`hostnet` and `HostSockRing`:** `SocketTable` uses an `RwLock` over the
+  descriptor map and a per-socket `Mutex<Socket>`, so operations on distinct
+  sockets proceed concurrently across vCPUs.  `Socket::handle` wraps an
+  `Arc<OwnedFd>` so `net_poll` clones an `Arc` and probes descriptors outside
+  socket locks with zero `dup`/`close` syscalls while dropping stale readiness
+  updates via per-socket `poll_seq`.  Connected non-DNS TCP stream sockets
+  lazily bind a `68 KiB` (`17`-page: `4 KiB` header + `32 KiB` RX + `32 KiB` TX)
+  shared-memory ring in guest user scratch (`net_stream_ring_bind`,
+  `net_stream_ring_unbind`, `net_stream_kick` via `UserScratchHandle`), pumped
+  concurrently by `"hl-smp-reactor"` (and between entries on 1-vCPU) with
+  `SeqCst` Dekker wakeups (`0xf4`), full-window `host_rx_parked` backpressure,
+  and synchronous detach before frame reclamation.
   Deferred policy verdicts (`NetworkPolicy::Filter` and DNS lookups) run off the
   submission path while `TurnTicket` preserves per-socket FIFO I/O order;
   resetting the table advances `epoch` so previously authorized handles fail
   with `EBADF`.
 - **Guest `libhostsock`:** Under SMP, `libhostsock` serializes `(hs->revents,
-  pollq.events)` updates and BSP `net_poll` snapshot publication with a
-  per-socket sleeping mutex (`ev_lock`, `struct uk_mutex`, so `pollq_propagate`
-  can lock `proplock`) and monotonic generation counter (`ev_gen`), preventing
-  BSP `net_poll` scans and AP socket operations from leaving readiness state
-  torn.
+  pollq.events)` updates and BSP `net_poll` / `HostSockRing` readiness
+  publication with a per-socket IRQ-safe spinlock (`ev_lock`, `uk_smp_lock_t`),
+  paired with per-direction `rx_lock` / `tx_lock` mutexes for shared descriptors
+  and a monotonic generation counter (`ev_gen`), preventing concurrent scans and
+  AP socket operations from leaving readiness or ring cursors torn.
 - **`hostfs`:** Under `smp`, synchronous `fs_*` host functions register with
   `HostFunction::concurrent` and serve BSP and AP calls concurrently over
   per-vCPU `G2H` queues while `HostFs` tracks open guest handles and in-flight
@@ -178,10 +187,10 @@ On Linux x86-64 KVM, `PausedMachine` is a linear, single-use token (`!Clone`):
 
 - `AppSandbox::pause_kvm_smp(&mut self) -> Result<PausedMachine>` stops and
   revokes the source VM, returning one `PausedMachine`
-  (`application/vnd.hyperlight.paused-machine.config.v1+json`) carrying
-  4 KiB-sparse guest memory (`SparsePageBlob`), architectural and split-irqchip
-  state, frozen host continuations, pending wake masks, and `GuestConfig` call
-  state.
+  (`application/vnd.hyperlight.paused-machine.config.v1+json`, format version 2)
+  carrying 4 KiB-sparse guest memory (`SparsePageBlob`), architectural,
+  `MSR_KVM_STEAL_TIME`, and split-irqchip state, frozen host continuations,
+  pending wake masks, and `GuestConfig` call state.
 - `SandboxBuilder::restore_paused_kvm_smp(self, paused)` consumes `paused` into
   a new `AppSandbox`.
 - `AppSandbox::resume_paused_kvm_smp(&mut self, paused)` and

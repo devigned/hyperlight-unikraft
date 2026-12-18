@@ -633,6 +633,17 @@ impl PendingCalls {
         }
     }
 
+    #[cfg(not(loom))]
+    pub(crate) fn record_reactor_error(&self, err: std::io::Error) {
+        let mut inbox = self.inbox.lock().unwrap();
+        if inbox.error.is_none() {
+            if inbox.ready_queue.is_empty() && inbox.staged_ids.is_empty() {
+                inbox.batch_epoch = inbox.batch_epoch.wrapping_add(1);
+            }
+            inbox.error = Some(err);
+        }
+    }
+
     /// Synchronous G2H `"AsyncHostCallPoll"` implementation: retires any
     /// `in_flight_step_ids` from the entering `step_async`, pops up to `64`
     /// non-cancelled completions (`<= MAX_BATCH_BYTES`) in `step_async` wire
@@ -823,6 +834,8 @@ struct ReactorCtrl {
     job: ReactorJob,
     running_seq: u64,
     next_seq: u64,
+    #[cfg(test)]
+    pause_pickup: bool,
 }
 
 #[cfg(not(loom))]
@@ -842,6 +855,8 @@ struct ReactorShared {
 #[cfg(not(loom))]
 pub(crate) struct SmpReactor {
     shared: Arc<ReactorShared>,
+    net: Arc<crate::hostnet::Net>,
+    #[cfg(test)]
     runtime_handle: tokio::runtime::Handle,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -850,18 +865,28 @@ pub(crate) struct SmpReactor {
 pub(crate) struct SmpReactorGuard<'a> {
     reactor: &'a SmpReactor,
     seq: u64,
+    is_active_step: bool,
 }
 
 #[cfg(not(loom))]
 impl Drop for SmpReactorGuard<'_> {
     fn drop(&mut self) {
-        self.reactor.disarm_and_quiesce(self.seq);
+        self.reactor
+            .disarm_and_quiesce(self.seq, self.is_active_step);
     }
 }
 
 #[cfg(not(loom))]
 impl SmpReactor {
+    #[allow(dead_code)]
     pub fn new(calls: Arc<PendingCalls>) -> std::io::Result<Self> {
+        Self::with_net(calls, Arc::new(crate::hostnet::Net::disabled()))
+    }
+
+    pub fn with_net(
+        calls: Arc<PendingCalls>,
+        net: Arc<crate::hostnet::Net>,
+    ) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()?;
@@ -871,11 +896,14 @@ impl SmpReactor {
             .lock()
             .unwrap()
             .set_reactor_runtime(runtime_handle.clone());
+        net.set_reactor_runtime(runtime_handle.clone());
         let shared = Arc::new(ReactorShared {
             ctrl: std::sync::Mutex::new(ReactorCtrl {
                 job: ReactorJob::Parked,
                 running_seq: 0,
                 next_seq: 0,
+                #[cfg(test)]
+                pause_pickup: false,
             }),
             work_cv: std::sync::Condvar::new(),
             ack_cv: std::sync::Condvar::new(),
@@ -883,18 +911,31 @@ impl SmpReactor {
             stop_waker: futures::task::AtomicWaker::new(),
         });
         let shared_thread = Arc::clone(&shared);
+        let net_thread = Arc::clone(&net);
         let thread = std::thread::Builder::new()
             .name("hl-smp-reactor".into())
-            .spawn(move || reactor_thread_main(runtime, calls, shared_thread))?;
+            .spawn(move || reactor_thread_main(runtime, calls, net_thread, shared_thread))?;
         Ok(Self {
             shared,
+            net,
+            #[cfg(test)]
             runtime_handle,
             thread: Some(thread),
         })
     }
 
+    #[cfg(test)]
     pub fn runtime_handle(&self) -> &tokio::runtime::Handle {
         &self.runtime_handle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_pause_pickup_for_test(&self, pause: bool) {
+        let mut ctrl = self.shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+        ctrl.pause_pickup = pause;
+        if !pause {
+            self.shared.work_cv.notify_all();
+        }
     }
 
     /// Drive `PendingCalls::poll_batch` between VM entries on the reactor's
@@ -913,7 +954,11 @@ impl SmpReactor {
             self.shared.work_cv.notify_one();
             seq
         };
-        let _guard = SmpReactorGuard { reactor: self, seq };
+        let _guard = SmpReactorGuard {
+            reactor: self,
+            seq,
+            is_active_step: false,
+        };
         rx.await
             .map_err(|_| std::io::Error::other("SMP reactor shut down during wait"))?
     }
@@ -930,35 +975,51 @@ impl SmpReactor {
             self.shared
                 .active_seq
                 .store(seq, std::sync::atomic::Ordering::Release);
+            self.net.set_reactor_step_active(true);
             ctrl.job = ReactorJob::ActiveStep { seq, waker };
             self.shared.work_cv.notify_one();
             seq
         };
-        SmpReactorGuard { reactor: self, seq }
+        SmpReactorGuard {
+            reactor: self,
+            seq,
+            is_active_step: true,
+        }
     }
 
-    fn disarm_and_quiesce(&self, seq: u64) {
-        let mut ctrl = self.shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-        if matches!(
-            &ctrl.job,
-            ReactorJob::WaitBatch { seq: g, .. } | ReactorJob::ActiveStep { seq: g, .. }
-                if *g == seq
-        ) {
-            ctrl.job = ReactorJob::Parked;
-        }
-        let _ = self.shared.active_seq.compare_exchange(
-            seq,
-            0,
-            std::sync::atomic::Ordering::AcqRel,
-            std::sync::atomic::Ordering::Relaxed,
-        );
-        self.shared.stop_waker.wake();
-        while ctrl.running_seq == seq {
-            ctrl = self
-                .shared
-                .ack_cv
-                .wait(ctrl)
-                .unwrap_or_else(|e| e.into_inner());
+    fn disarm_and_quiesce(&self, seq: u64, is_active_step: bool) {
+        let cancelled_unstarted_active = {
+            let mut ctrl = self.shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
+            let mut unstarted_active = false;
+            if matches!(
+                &ctrl.job,
+                ReactorJob::WaitBatch { seq: g, .. } | ReactorJob::ActiveStep { seq: g, .. }
+                    if *g == seq
+            ) {
+                unstarted_active = matches!(&ctrl.job, ReactorJob::ActiveStep { .. });
+                ctrl.job = ReactorJob::Parked;
+            }
+            let _ = self.shared.active_seq.compare_exchange(
+                seq,
+                0,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.shared.stop_waker.wake();
+            while ctrl.running_seq == seq {
+                ctrl = self
+                    .shared
+                    .ack_cv
+                    .wait(ctrl)
+                    .unwrap_or_else(|e| e.into_inner());
+            }
+            if is_active_step {
+                self.net.set_reactor_step_active(false);
+            }
+            unstarted_active
+        };
+        if cancelled_unstarted_active {
+            self.net.flush_active_step_rings();
         }
     }
 }
@@ -978,6 +1039,7 @@ impl Drop for SmpReactor {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+        self.net.set_reactor_step_active(false);
     }
 }
 
@@ -985,12 +1047,24 @@ impl Drop for SmpReactor {
 fn reactor_thread_main(
     runtime: tokio::runtime::Runtime,
     calls: Arc<PendingCalls>,
+    net: Arc<crate::hostnet::Net>,
     shared: Arc<ReactorShared>,
 ) {
     loop {
         let job = {
             let mut ctrl = shared.ctrl.lock().unwrap_or_else(|e| e.into_inner());
-            while matches!(ctrl.job, ReactorJob::Parked) {
+            while matches!(ctrl.job, ReactorJob::Parked)
+                || ({
+                    #[cfg(test)]
+                    {
+                        ctrl.pause_pickup && !matches!(ctrl.job, ReactorJob::Shutdown)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        false
+                    }
+                })
+            {
                 ctrl = shared.work_cv.wait(ctrl).unwrap_or_else(|e| e.into_inner());
             }
             match std::mem::replace(&mut ctrl.job, ReactorJob::Parked) {
@@ -1014,15 +1088,33 @@ fn reactor_thread_main(
                     if shared.active_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
                         return Poll::Ready(None);
                     }
-                    calls.poll_batch(cx).map(Some)
+                    match calls.poll_batch(cx) {
+                        Poll::Ready(res) => Poll::Ready(Some(res)),
+                        Poll::Pending => match net.poll_stream_rings(cx) {
+                            Ok(Some(_ep)) => Poll::Ready(Some(Ok(Wake::Timer))),
+                            Ok(None) => Poll::Pending,
+                            Err(err) => Poll::Ready(Some(Err(err))),
+                        },
+                    }
                 }));
                 if let Some(outcome) = res {
                     let _ = tx.send(outcome);
                 }
             }
             Err((seq, waker)) => {
+                struct ActiveStepNetGuard<'a>(&'a crate::hostnet::Net);
+                impl Drop for ActiveStepNetGuard<'_> {
+                    fn drop(&mut self) {
+                        self.0.set_reactor_step_active(false);
+                    }
+                }
                 calls.set_active_waker(Some(Arc::clone(&waker)));
-                runtime.block_on(run_active_step_loop(&calls, &*waker, &shared, seq));
+                net.set_reactor_step_active(true);
+                {
+                    let _net_guard = ActiveStepNetGuard(&net);
+                    runtime.block_on(run_active_step_loop(&calls, &net, &*waker, &shared, seq));
+                }
+                net.flush_active_step_rings();
                 calls.set_active_waker(None);
             }
         }
@@ -1036,6 +1128,7 @@ fn reactor_thread_main(
 #[cfg(not(loom))]
 async fn run_active_step_loop(
     calls: &PendingCalls,
+    net: &crate::hostnet::Net,
     waker: &dyn PvIrqWaker,
     shared: &ReactorShared,
     seq: u64,
@@ -1047,32 +1140,61 @@ async fn run_active_step_loop(
             if shared.active_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
                 return Poll::Ready(());
             }
-            match calls.poll_reactor_step(cx) {
-                ReactorStep::SignalNeeded(epoch) => {
-                    if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
-                        calls.mark_irq_signaled(epoch);
-                        retry_sleep = None;
-                        continue;
-                    }
-                    let deadline =
-                        tokio::time::Instant::now() + std::time::Duration::from_micros(200);
-                    let sleep = match &mut retry_sleep {
-                        Some(s) => {
-                            s.as_mut().reset(deadline);
-                            s
-                        }
-                        None => retry_sleep.insert(Box::pin(tokio::time::sleep_until(deadline))),
-                    };
-                    if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
-                        continue;
-                    }
-                    return Poll::Pending;
+            let ring_irq_ep = match net.poll_stream_rings(cx) {
+                Ok(ep) => ep,
+                Err(err) => {
+                    calls.record_reactor_error(err);
+                    None
                 }
-                ReactorStep::Pending => {
+            };
+            let step = calls.poll_reactor_step(cx);
+            let signaled = match (ring_irq_ep, step) {
+                (None, ReactorStep::Pending) => {
                     retry_sleep = None;
                     return Poll::Pending;
                 }
+                (Some(ring_ep), ReactorStep::SignalNeeded(epoch)) => {
+                    if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
+                        net.ack_ring_irq(ring_ep);
+                        calls.mark_irq_signaled(epoch);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (Some(ring_ep), ReactorStep::Pending) => {
+                    if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
+                        net.ack_ring_irq(ring_ep);
+                        true
+                    } else {
+                        false
+                    }
+                }
+                (None, ReactorStep::SignalNeeded(epoch)) => {
+                    if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
+                        calls.mark_irq_signaled(epoch);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            };
+            if signaled {
+                retry_sleep = None;
+                continue;
             }
+            let deadline = tokio::time::Instant::now() + std::time::Duration::from_micros(200);
+            let sleep = match &mut retry_sleep {
+                Some(s) => {
+                    s.as_mut().reset(deadline);
+                    s
+                }
+                None => retry_sleep.insert(Box::pin(tokio::time::sleep_until(deadline))),
+            };
+            if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
+                continue;
+            }
+            return Poll::Pending;
         }
     })
     .await;

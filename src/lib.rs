@@ -2561,11 +2561,15 @@ impl GuestConfig {
         // An entry starts with an empty inbox: a previous one that failed
         // in the hypervisor may have left events behind.
         self.events.lock().unwrap().clear();
+        self.net.ack_all_ring_irqs();
         let report_res = {
             let _reactor_guard = reactor.map(|r| r.arm_step(Arc::new(sandbox.smp_wake_handle())));
             self.profile
                 .entry(name, || sandbox.call::<Vec<u8>>(name, args))
         };
+        if report_res.is_ok() {
+            let _ = sandbox.pump_stopped_net_rings(&self.net, reactor.is_some());
+        }
         let report = match report_res {
             Ok(report) => {
                 if name == "step_async" {
@@ -2649,6 +2653,7 @@ impl GuestConfig {
     fn finish_entry_error(&self, terminal_timeline: bool) {
         if terminal_timeline {
             self.async_calls.clear();
+            self.net.detach_all_rings();
             self.console.finish();
         }
     }
@@ -2793,7 +2798,7 @@ impl GuestConfig {
     /// means the guest is blocked for good: nothing the host watches, or
     /// could watch, will ever change its state.
     fn can_wake(&self) -> bool {
-        self.next_wakeup_at().is_some() || self.net.has_waitable()
+        self.next_wakeup_at().is_some() || self.net.has_waitable() || self.net.has_reactor_work()
     }
 
     /// True iff zero `HostFs` handles/in-flight ops, zero `SocketTable`
@@ -4431,6 +4436,7 @@ impl SandboxBuilder {
                 _ => None,
             }
         };
+        sandbox.bind_net_user_scratch(&cfg.net);
         #[cfg(not(loom))]
         let smp_reactor = build_smp_reactor(vcpus, &cfg)?;
         let async_calls = cfg.async_calls.clone();
@@ -4596,6 +4602,7 @@ impl SandboxBuilder {
             f(sandbox.interrupt_handle());
         }
         let pending = apply_restored_paused_state(&cfg, state);
+        sandbox.bind_net_user_scratch(&cfg.net);
         #[cfg(not(loom))]
         let smp_reactor = build_smp_reactor(vcpus, &cfg)?;
         let async_calls = cfg.async_calls.clone();
@@ -4768,13 +4775,97 @@ fn capture_paused_guest_state(
 }
 
 #[cfg(not(loom))]
+struct HyperlightUserScratch(hyperlight_host::UserScratchHandle);
+
+#[cfg(not(loom))]
+impl hostnet::UserScratchAccess for HyperlightUserScratch {
+    fn user_scratch_gpa_bounds(&self) -> Option<(u64, usize)> {
+        self.0.gpa_bounds()
+    }
+
+    fn with_user_scratch(
+        &self,
+        offset: usize,
+        len: usize,
+        f: &mut hostnet::RingScratchCallback<'_>,
+    ) -> std::result::Result<bool, i32> {
+        let mut inner_res = Ok(());
+        match self.0.with_user_scratch(offset, len, |mem, base| {
+            let view = hostnet::HostSharedMemoryView::new(mem, base, len);
+            inner_res = f(&view);
+            Ok(())
+        }) {
+            Ok(Some(())) => inner_res.map(|()| true),
+            Ok(None) => Ok(false),
+            Err(_) => Err(errno::EFAULT),
+        }
+    }
+}
+
+trait SandboxUserScratchExt {
+    #[cfg(not(loom))]
+    fn bind_net_user_scratch(&self, net: &hostnet::Net);
+
+    #[cfg(loom)]
+    fn bind_net_user_scratch(&self, net: &hostnet::Net) {
+        let _ = net;
+    }
+
+    fn pump_stopped_net_rings(
+        &mut self,
+        net: &hostnet::Net,
+        post_step_recheck: bool,
+    ) -> Result<bool>;
+}
+
+impl SandboxUserScratchExt for Sandbox {
+    #[cfg(not(loom))]
+    fn bind_net_user_scratch(&self, net: &hostnet::Net) {
+        net.set_user_scratch(Some(Arc::new(HyperlightUserScratch(
+            self.user_scratch_handle(),
+        ))));
+    }
+
+    fn pump_stopped_net_rings(
+        &mut self,
+        net: &hostnet::Net,
+        post_step_recheck: bool,
+    ) -> Result<bool> {
+        if !net.has_bound_rings() {
+            return Ok(false);
+        }
+        #[cfg(not(loom))]
+        {
+            let sandbox = &mut *self;
+            net.pump_stopped_rings_with(post_step_recheck, &mut |offset, len, f| {
+                let mut inner_res = Ok(());
+                sandbox
+                    .with_stopped_user_scratch(offset, len, |mem, base| {
+                        let view = hostnet::HostSharedMemoryView::new(mem, base, len);
+                        inner_res = f(&view);
+                        Ok(())
+                    })
+                    .map_err(|_| errno::EFAULT)?;
+                inner_res
+            })
+            .map_err(|e| Error::Wait(std::io::Error::from_raw_os_error(e)))
+        }
+        #[cfg(loom)]
+        {
+            let _ = post_step_recheck;
+            net.pump_rings_once()
+                .map_err(|e| Error::Wait(std::io::Error::from_raw_os_error(e)))
+        }
+    }
+}
+
+#[cfg(not(loom))]
 fn build_smp_reactor(vcpus: u32, cfg: &GuestConfig) -> Result<Option<async_calls::SmpReactor>> {
     if vcpus <= 1 {
         return Ok(None);
     }
-    let reactor = async_calls::SmpReactor::new(cfg.async_calls.clone()).map_err(Error::Wait)?;
-    cfg.net
-        .set_reactor_runtime(reactor.runtime_handle().clone());
+    let reactor = async_calls::SmpReactor::with_net(cfg.async_calls.clone(), cfg.net.clone())
+        .map_err(Error::Wait)?;
     Ok(Some(reactor))
 }
 
@@ -5101,9 +5192,13 @@ impl AppSandbox {
         if let Some(exit) = self.exited {
             return Ok(exit);
         }
+        let _ = self
+            .sandbox
+            .pump_stopped_net_rings(&self.config.net, false)?;
         // Interest in a socket needs a wait the guest submits; an unrelated
         // call still pending must not keep that wait from being asked for.
         if self.config.net.needs_async_wait() {
+            self.config.net.ack_all_ring_irqs();
             #[cfg(not(loom))]
             let yielded = self.config.enter_with_reactor(
                 &mut self.sandbox,
@@ -5119,6 +5214,9 @@ impl AppSandbox {
             if !matches!(self.note(yielded), Yield::Blocked { .. }) {
                 return Ok(yielded);
             }
+            let _ = self
+                .sandbox
+                .pump_stopped_net_rings(&self.config.net, false)?;
             // With another call pending the guest may be parked on that
             // alone, having armed an interest it no longer waits on.
             if !self.async_calls.is_pending() && self.config.net.needs_async_wait() {
@@ -5134,20 +5232,38 @@ impl AppSandbox {
             }
             return Ok(Yield::Blocked { until: None });
         }
-        #[cfg(not(loom))]
-        let completed = if let Some(reactor) = &self.smp_reactor {
-            reactor.wait_batch().await.map_err(Error::Wait)? == async_calls::Wake::Calls
+        let completed = if !self.async_calls.is_pending()
+            && self.config.net.pending_ring_irq_epoch().is_some()
+        {
+            false
         } else {
-            poll_fn(|cx| self.async_calls.poll_batch(cx))
+            #[cfg(not(loom))]
+            let c = if let Some(reactor) = &self.smp_reactor {
+                reactor.wait_batch().await.map_err(Error::Wait)? == async_calls::Wake::Calls
+            } else {
+                poll_fn(|cx| match self.async_calls.poll_batch(cx) {
+                    std::task::Poll::Ready(res) => std::task::Poll::Ready(res),
+                    std::task::Poll::Pending => match self.config.net.poll_stream_rings(cx) {
+                        Ok(Some(_ep)) => std::task::Poll::Ready(Ok(async_calls::Wake::Timer)),
+                        Ok(None) => std::task::Poll::Pending,
+                        Err(err) => std::task::Poll::Ready(Err(err)),
+                    },
+                })
                 .await
                 .map_err(Error::Wait)?
-                == async_calls::Wake::Calls
+                    == async_calls::Wake::Calls
+            };
+            #[cfg(loom)]
+            let c = poll_fn(|cx| self.async_calls.poll_batch(cx))
+                .await
+                .map_err(Error::Wait)?
+                == async_calls::Wake::Calls;
+            c
         };
-        #[cfg(loom)]
-        let completed = poll_fn(|cx| self.async_calls.poll_batch(cx))
-            .await
-            .map_err(Error::Wait)?
-            == async_calls::Wake::Calls;
+        let _ = self
+            .sandbox
+            .pump_stopped_net_rings(&self.config.net, false)?;
+        self.config.net.ack_all_ring_irqs();
         let result = if completed {
             #[cfg(not(loom))]
             let res = self.config.enter_with_reactor(
@@ -5490,6 +5606,7 @@ impl AppSandbox {
         let options = SnapshotOptions::default().scratch_size(mb_to_bytes(mb));
         let snapshot = self.sandbox.snapshot_with_options(&options)?;
         // The sandbox continues from the capture, on its scratch size.
+        self.sandbox.bind_net_user_scratch(&self.config.net);
         self.config.scratch_size = Some(mb_to_bytes(mb));
         self.mark_clean()?;
         record_scratch_mb(snapshot, Some(mb))
@@ -5536,6 +5653,7 @@ impl AppSandbox {
         // discarded; the restored guest re-creates the ones it holds on its resume entry.
         self.config.hostfs.reset();
         self.config.net.reset();
+        self.sandbox.bind_net_user_scratch(&self.config.net);
         self.exited = None;
         self.pending = None;
         self.async_calls.clear();
@@ -5739,6 +5857,7 @@ impl AppSandbox {
             cpl0_syscalls: _,
         } = paused;
         self.sandbox.resume_paused_kvm_smp(inner)?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
         apply_resumed_paused_state(
             &self.async_calls,
             &self.config,
@@ -5766,7 +5885,9 @@ impl AppSandbox {
         }
         self.check_ready()?;
         self.ensure_running()?;
-        Ok(self.sandbox.move_kvm_smp()?)
+        self.sandbox.move_kvm_smp()?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
+        Ok(())
     }
 
     /// Return cumulative host call, per-port VM exit, MSI, and dormant-AP
@@ -7313,14 +7434,14 @@ mod tests {
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "f41b929b7ac984af330543880c99f13e51ca029de1cd80afa5ae2421f22677e1"
+            "b339c1829f51adf4cd5a01e1066ccd03e2cd0d44161fc888e79bdc2d3561dd5f"
         );
-        assert_eq!(SMP_CPL0_ELF_SIZE, 1_060_824);
+        assert_eq!(SMP_CPL0_ELF_SIZE, 1_109_976);
         assert_eq!(
             SMP_ARM64_ELF_SHA256,
-            "1a687664e529e12a01abddcd8d133d5aba407b9c0f8c3e779eabfcb6877a4e67"
+            "cca108ba32f0a22d6137c0bc33e10d5d6d9d79e0a3f3d9091cd8e3bbf97d8258"
         );
-        assert_eq!(SMP_ARM64_ELF_SIZE, 1_229_464);
+        assert_eq!(SMP_ARM64_ELF_SIZE, 1_268_728);
         let hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
             .elf_sha256()
             .iter()
