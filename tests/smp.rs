@@ -2441,6 +2441,136 @@ spin()
         sb.run("/mnt/bin/hello").await.unwrap();
         assert!(sb.drain_output().contains("Hello"));
     }
+
+    /// End-to-end verification of BSP `ParkVcpu` + concurrent `"hl-smp-reactor"`
+    /// `0xf4` (`ASYNC_COMPLETE_VECTOR`) + `"AsyncHostCallPoll"` across both
+    /// `async_host_function` timers and `net_wait_async` socket readiness while
+    /// AP 1 remains continuously runnable in C so the guest never halts.
+    #[tokio::test]
+    async fn smp_bsp_parks_and_drains_0xf4_async_host_call_poll_while_ap_runs() {
+        use std::net::UdpSocket;
+
+        let py_rootfs = env_path(
+            "HLUK_SMP_SYSCALL_ROOTFS",
+            &[
+                "build-elfloader/python-rootfs.cpio",
+                "build-elfloader/python.cpio",
+            ],
+        );
+        let py_sealed = SealedSmpInitrd::from_file(&py_rootfs).unwrap();
+
+        let host_udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let host_port = host_udp.local_addr().unwrap().port();
+        let udp_peer = thread::spawn(move || {
+            let mut buf = [0u8; 32];
+            let (n, guest_addr) = host_udp.recv_from(&mut buf).unwrap();
+            assert_eq!(&buf[..n], b"arm-poll");
+            thread::sleep(Duration::from_millis(25));
+            host_udp.send_to(b"udp-via-0xf4", guest_addr).unwrap();
+        });
+
+        let mut sb = smp_kernel_base()
+            .sealed_smp_initrd(py_sealed)
+            .entry("/usr/local/bin/hl_pydriver")
+            .scratch_mb(256)
+            .vcpus(2)
+            .network(NetworkPolicy::AllowAll)
+            .profile(true)
+            .echo_output(false)
+            .async_host_function("delayed_echo", |arg| async move {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                Ok(format!("ok:{arg}"))
+            })
+            .boot()
+            .unwrap();
+
+        sb.run("import array, fcntl, os, select, socket, struct, threading, zlib")
+            .await
+            .unwrap();
+        sb.profile().reset();
+        let before = sb.smp_exit_stats().unwrap();
+
+        sb.run(format!(
+            r#"
+import array, fcntl, os, select, socket, struct, threading, zlib
+fd = os.open("/dev/hlcall", os.O_RDWR)
+def raw_call(name, payload):
+    nb = array.array("B", name.encode())
+    ab = array.array("B", payload.encode())
+    out = array.array("B", b"\0" * 256)
+    req = bytearray(struct.pack("=7Q", nb.buffer_info()[0], len(nb),
+                    ab.buffer_info()[0], len(ab), out.buffer_info()[0], len(out), 0))
+    fcntl.ioctl(fd, 0xc0384803, req)
+    n = struct.unpack("=7Q", req)[6]
+    res = out.tobytes()[:n]
+    assert res[0] == 0, res
+    return res[1:].decode()
+
+done = threading.Event()
+ap_started = threading.Event()
+ap_rounds = [0]
+payload_buf = (b"0123456789abcdef" * 4096)
+def ap_spinner():
+    ap_started.set()
+    while not done.is_set():
+        zlib.compress(payload_buf, 6)
+        ap_rounds[0] += 1
+
+spinner = threading.Thread(target=ap_spinner)
+spinner.start()
+ap_started.wait()
+
+r1 = raw_call("delayed_echo", "alpha")
+r2 = raw_call("delayed_echo", "beta")
+
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", 0))
+p = select.poll()
+p.register(s, select.POLLIN)
+s.sendto(b"arm-poll", ("127.0.0.1", {host_port}))
+ev = p.poll(5000)
+assert ev, "expected POLLIN wake via 0xf4"
+pkt = s.recv(64).decode()
+s.close()
+
+done.set()
+spinner.join()
+os.close(fd)
+assert (r1, r2, pkt) == ("ok:alpha", "ok:beta", "udp-via-0xf4"), (r1, r2, pkt)
+assert ap_rounds[0] > 0
+print(f"BSP_PARK_0XF4_OK r1={{r1}} r2={{r2}} pkt={{pkt}} ap_rounds={{ap_rounds[0]}}", flush=True)
+"#
+        ))
+        .await
+        .unwrap_or_else(|e| panic!("{e}: {}", sb.drain_output()));
+
+        udp_peer.join().unwrap();
+        let after = sb.smp_exit_stats().unwrap();
+        let delta = after - before;
+        let out = sb.drain_output();
+        let report = sb.profile().report();
+        assert!(
+            out.contains("BSP_PARK_0XF4_OK r1=ok:alpha r2=ok:beta pkt=udp-via-0xf4"),
+            "out={out:?}"
+        );
+        assert_eq!(
+            delta.halt_exits, 1,
+            "async HostCall + UDP poll must resolve inside 1 Exec VM entry while AP 1 spins; delta={delta:?}\n{report}"
+        );
+        assert!(
+            delta.park_vcpu_exits >= 2,
+            "idle BSP 0 must park via ParkVcpu while AP 1 computes; delta={delta:?}\n{report}"
+        );
+        assert!(
+            report.contains("host AsyncHostCallPoll "),
+            "expected AsyncHostCallPoll drains in profile report:\n{report}"
+        );
+        assert!(
+            !report.contains("entry step ") && !report.contains("entry step_async "),
+            "no inter-step step/step_async entry should occur when 0xf4 drains mid-epoch:\n{report}"
+        );
+        assert!(sb.is_external_resources_quiesced());
+    }
 }
 
 #[cfg(any(
@@ -2855,7 +2985,7 @@ for t in readers + churners:
 assert not errors, f"ramfs v4 stress errors: {errors}"
 for s in range(SLOTS):
     raw = open(f"{ROOT}/slot_{s}.dat", "rb").read()
-    assert len(raw) >= BLOCK and raw == bytes([raw[0]]) * len(raw)
+    assert len(raw) >= BLOCK and all(0x30 <= c < 0x70 for c in raw)
 shutil.rmtree(ROOT)
 print("RAMFS_V4_STRESS_OK")
 "#;

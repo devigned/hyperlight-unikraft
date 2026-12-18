@@ -258,6 +258,7 @@ static void *deadline_worker(void *unused)
 #define SELECT_MS 3000
 
 static unsigned roles_taken;
+static unsigned role_cpu_mask;
 static unsigned role_cpu[3];
 static unsigned cand_cpu[NCAND];
 
@@ -272,7 +273,7 @@ static void *candidate(void *arg)
 	static void *(*const body[3])(void *) = { fs_worker, net_worker,
 						   deadline_worker };
 	unsigned idx = (unsigned)(uintptr_t)arg;
-	unsigned c, r, i;
+	unsigned c, r;
 	long long t0 = now_ms();
 
 #ifdef UK_THREADF_PINNED
@@ -280,21 +281,21 @@ static void *candidate(void *arg)
 #endif
 	c = ukplat_smp_idx();
 	cand_cpu[idx] = c;
-	if (c == 0)
+	if (c == 0 || c >= 32)
+		return NULL;
+	if (__atomic_fetch_or(&role_cpu_mask, 1u << c, __ATOMIC_SEQ_CST) &
+	    (1u << c))
 		return NULL;
 	for (;;) {
 		r = __atomic_load_n(&roles_taken, __ATOMIC_SEQ_CST);
 		if (r >= 3)
 			return NULL;
-		for (i = 0; i < r; i++)
-			if (role_cpu[i] == c)
-				return NULL;
-		role_cpu[r] = c;
 		if (__atomic_compare_exchange_n(&roles_taken, &r, r + 1, 0,
 						__ATOMIC_SEQ_CST,
 						__ATOMIC_SEQ_CST))
 			break;
 	}
+	role_cpu[r] = c;
 	while (__atomic_load_n(&roles_taken, __ATOMIC_SEQ_CST) < 3)
 		if (now_ms() - t0 > SELECT_MS || (usleep(1000), 0)) {
 			printf("combined role %u on cpu %u: no three APs\n", r, c);
@@ -328,6 +329,7 @@ static int dispatch(const uint8_t *fc, size_t fc_len)
 	peer.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 	arrived = 0;
 	roles_taken = 0;
+	role_cpu_mask = 0;
 	for (; made < NCAND; made++)
 		if (pthread_create(&t[made], NULL, candidate,
 				   (void *)(uintptr_t)made))

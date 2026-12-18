@@ -340,7 +340,14 @@ macro_rules! register_fs {
             // a Tokio runtime: a backend may need one to make a timer or a
             // socket, and `submit` enters the guest without. There the
             // operation is left for the driver, as a batched one is.
-            let first = if tokio::runtime::Handle::try_current().is_ok() {
+            // On SMP sandboxes, enter the dedicated reactor runtime so timers
+            // or tasks created during the first poll bind to the live reactor.
+            let reactor_rt = inbox.lock().unwrap().reactor_runtime_handle();
+            let first = if let Some(handle) = reactor_rt {
+                let _enter = handle.enter();
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                operation.as_mut().poll(&mut cx)
+            } else if tokio::runtime::Handle::try_current().is_ok() {
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 operation.as_mut().poll(&mut cx)
             } else {
@@ -991,7 +998,7 @@ pub(crate) fn register(
     target: &mut impl Registerable,
     mounts: &[Mount],
     profile: &std::sync::Arc<crate::profile::Profile>,
-    inbox: &Arc<std::sync::Mutex<crate::async_calls::Inbox>>,
+    inbox: &Arc<crate::async_calls::InboxMutex>,
 ) -> crate::Result<Arc<BatchFunctions>> {
     let accounting = hostfs.accounting.clone();
     let mut batch = BatchFunctions::new();
@@ -1772,7 +1779,7 @@ mod tests {
         assert_eq!(try_reply[0], 2);
         let id = u64::from_le_bytes(try_reply[1..9].try_into().unwrap());
         assert!(!hostfs.is_quiesced());
-        inbox.lock().unwrap().cancel(id);
+        crate::async_calls::SharedInboxExt::cancel_id(&*inbox, id);
         assert!(hostfs.is_quiesced());
     }
 

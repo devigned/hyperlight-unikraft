@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright 2026 The Hyperlight Authors.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use hyperlight_common::flatbuffer_wrappers::{
     ExternalValueSource,
@@ -10,7 +10,11 @@ use hyperlight_common::flatbuffer_wrappers::{
 };
 use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
 
-use crate::{HostFunctionTable, async_calls, hostconsole, hostfs, hostnet};
+use crate::{
+    HostFunctionTable,
+    async_calls::{self, SharedInboxExt},
+    hostconsole, hostfs, hostnet,
+};
 
 pub(crate) const MAX_COUNT: usize = 64;
 
@@ -201,26 +205,23 @@ pub(crate) fn submit(
     bytes: &[u8],
     table: &HostFunctionTable,
     net: &Arc<hostnet::Net>,
-    inbox: &Arc<Mutex<async_calls::Inbox>>,
+    inbox: &Arc<async_calls::InboxMutex>,
     filesystem: &hostfs::BatchFunctions,
     console: &Arc<crate::Console>,
     profile: &Arc<crate::profile::Profile>,
     yielding: bool,
 ) -> anyhow::Result<Vec<u8>> {
+    if !yielding {
+        inbox.retire_in_flight_step();
+    }
     // Validate the entire batch and reserve capacity before any side effect.
     let Batch {
         requests,
         cancelled,
     } = decode(bytes, filesystem)?;
-    {
-        let mut inbox = inbox.lock().unwrap();
-        inbox
-            .check_capacity_after_cancel(requests.len(), &cancelled)
-            .map_err(anyhow::Error::msg)?;
-        for id in cancelled {
-            inbox.cancel(id);
-        }
-    }
+    inbox
+        .cancel_batch(requests.len(), &cancelled)
+        .map_err(anyhow::Error::msg)?;
     let mut ids = Vec::with_capacity(requests.len() * 12);
     for request in requests {
         let network = matches!(request, Request::Net(_));
@@ -294,6 +295,7 @@ pub(crate) fn submit(
 #[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
+    use std::sync::Mutex;
 
     #[test]
     fn halt_report_validates_lengths_flags_and_submission_ids() {
@@ -482,7 +484,7 @@ mod tests {
                 Ok("done".into())
             })),
         )]));
-        let mut engine = async_calls::PendingCalls::default();
+        let engine = async_calls::PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let net = Arc::new(hostnet::Net::disabled());
         let filesystem = hostfs::BatchFunctions::new();
@@ -598,7 +600,7 @@ mod tests {
     async fn platform_queries_return_typed_completions() {
         use futures::future::poll_fn;
 
-        let mut engine = async_calls::PendingCalls::default();
+        let engine = async_calls::PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let requests = batch(
             vec![

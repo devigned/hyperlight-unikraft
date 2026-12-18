@@ -458,7 +458,10 @@ fn smp_python_conformance_all_modules() {
         .unwrap_or(2);
     assert!(vcpus >= 2, "HLUK_SMP_VCPUS must be >= 2, got {vcpus}");
 
-    let default_jobs = {
+    let default_jobs = if cfg!(target_os = "macos") {
+        // Apple Hypervisor.framework shares one VM address space per process.
+        1
+    } else {
         let host_cpus = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(4);

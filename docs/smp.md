@@ -23,12 +23,12 @@ to one vCPU.
 - `smp-embedded-guest` (implies `smp`): embeds one verified SMP `elfloader` at
   build time, checked in `build.rs` against its pinned SHA-256 and byte length:
   - **Linux and Windows x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
-    (`0787ee72ce532896dde1049926fec8d459a07b47f14e73e90ae45d396e50f773`),
-    `SMP_CPL0_ELF_SIZE` (`1,032,024` bytes).
+    (`2c2e2fba7d57e4c3e9fa3c019f8fd689eee08bd93069201f16d7aa2dd6fb026a`),
+    `SMP_CPL0_ELF_SIZE` (`1,052,632` bytes).
   - **macOS Apple Silicon (`HLUK_SMP_ARM64_ELF`, or `HLUK_SMP_CPL0_ELF`):**
     `SMP_ARM64_ELF_SHA256`
-    (`3309f1c5256a40cc43a7fc8b9c3bc1611c4c0dea92f8731745ebf66296b638cf`),
-    `SMP_ARM64_ELF_SIZE` (`1,210,968` bytes).
+    (`f03aeefa5fad48723497775e752bf1f1d158324bbba692d2c65812957da13c20`),
+    `SMP_ARM64_ELF_SIZE` (`1,229,448` bytes).
 
 ```sh
 # Linux x86-64 (KVM):
@@ -108,13 +108,22 @@ Two guest boot modes exist at `2..=8` vCPUs:
 
 ## Concurrent Host I/O, Epoch Scheduling, and Exit Telemetry
 
-- **BSP ownership, dormant APs, and IPI coalescing:** On Linux x86-64 (KVM and
-  MSHV) and Windows x86-64 WHP, BSP 0 runs inline on the caller thread; on macOS
-  Apple Silicon HVF, the caller thread synchronously drives BSP 0 on its
-  dedicated persistent owner thread (`hl-hvf-bsp-0`) so `AppSandbox` remains
-  `Send` while keeping `hv_vcpu_create`, `hv_vcpu_run`, and `hv_vcpu_destroy`
-  pinned to each vCPU's owning OS thread within the host process's Stage-2
-  `MAX_CPUS` reservation.
+- **BSP parking, concurrent host reactor, and IPI coalescing:** On Linux x86-64
+  (KVM and MSHV) and Windows x86-64 WHP, BSP 0 runs inline on the caller
+  thread; on macOS Apple Silicon HVF, the caller thread synchronously drives
+  BSP 0 on its dedicated persistent owner thread (`hl-hvf-bsp-0`) with
+  `QOS_CLASS_USER_INTERACTIVE` and unified `CNTVOFF_EL2` across vCPUs so
+  `AppSandbox` remains `Send` while keeping `hv_vcpu_create`, `hv_vcpu_run`,
+  and `hv_vcpu_destroy` pinned to each vCPU's owning OS thread within the host
+  process's Stage-2 `MAX_CPUS` reservation.  When BSP 0 is idle while APs are
+  active, BSP 0 parks via `ParkVcpu` on per-vCPU host condition variables
+  instead of spinning in the guest.  Each multi-vCPU `AppSandbox` owns a
+  persistent `"hl-smp-reactor"` thread running a single-threaded Tokio runtime
+  that polls `AsyncCalls`, timers, and `net_wait_async` concurrently during VM
+  entries, signals vector `0xf4` (`SmpWakeHandle::signal_pv_irq`) so CPU 0
+  wakes and drains batched completions via `"AsyncHostCallPoll"` without halting
+  APs, and quiesces via RAII `Drop` before every entry exit, `PausedMachine`
+  capture, or `Snapshot` restore.
   APs `1..vcpus` run on a persistent worker pool, and untimed-parked APs with
   empty run queues and no pending wake remain dormant across host `Step` epochs
   without thread switches or VM entries; Unikraft places new unpinned threads on
@@ -123,8 +132,8 @@ Two guest boot modes exist at `2..=8` vCPUs:
   Cross-vCPU wakes and reschedules coalesce under per-target masks (`SendIpi` +
   `KVM_SIGNAL_MSI` on KVM, `MSHV_REQUEST_INTERRUPT` on MSHV, or
   `WHvRequestInterrupt` on WHP; host-routed software SGI mailbox +
-  `hv_vcpus_exit` / `VI` injection on HVF, with hardware `TLBI ... ISH`
-  shootdowns on arm64).
+  `hv_vcpus_exit` / `VI` injection on HVF, eliding `WAKE_VECTOR` vIRQs when
+  waking parked APs, with hardware `TLBI ... ISH` shootdowns on arm64).
 - **`AppSandbox::smp_exit_stats` (`kvm_smp_exit_stats` / `mshv_smp_exit_stats` /
   `whp_smp_exit_stats` / `hvf_smp_exit_stats`):** Under `smp`,
   `AppSandbox::smp_exit_stats(&self) -> Result<KvmSmpExitStats>` returns
@@ -132,8 +141,10 @@ Two guest boot modes exist at `2..=8` vCPUs:
   dormant-AP epoch counters (`Sub` yields interval deltas).
 - **`hostnet`:** `SocketTable` uses an `RwLock` over the descriptor map and a
   per-socket `Mutex<Socket>`, so operations on distinct sockets proceed
-  concurrently across vCPUs.  `net_poll` probes duplicate descriptors outside
-  socket locks and drop stale readiness updates via per-socket `poll_seq`.
+  concurrently across vCPUs.  `Socket::handle` wraps an `Arc<OwnedFd>` so
+  `net_poll` clones an `Arc` and probes descriptors outside socket locks with
+  zero `dup`/`close` syscalls while dropping stale readiness updates via
+  per-socket `poll_seq`.
   Deferred policy verdicts (`NetworkPolicy::Filter` and DNS lookups) run off the
   submission path while `TurnTicket` preserves per-socket FIFO I/O order;
   resetting the table advances `epoch` so previously authorized handles fail

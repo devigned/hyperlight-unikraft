@@ -69,6 +69,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   allocator magazines with pre-faulted stack headroom; Hyperlight decodes
   `2 MiB` and `1 GiB` guest Stage-1 block leaves across snapshots,
   `PausedMachine` moves, `ET_CORE` crash dumps, and GDB GVA translation.
+- Multi-vCPU async reactor, BSP parking, and VMA/fdtab/pipe scaling: multi-vCPU
+  sandboxes now run a persistent `"hl-smp-reactor"` Tokio thread that polls
+  async host calls, timers, and socket waits concurrently during VM entries and
+  wakes parked CPU 0 via vector `0xf4` (`SmpWakeHandle::signal_pv_irq` +
+  `"AsyncHostCallPoll"`); `Net::poll` clones `Arc<OwnedFd>` without `dup`
+  syscalls; Hyperlight parks idle BSP 0 on per-vCPU condition variables, reuses
+  bounded `64 KiB` `G2hBuffers`, and elides HVF `WAKE_VECTOR` vIRQs on parked
+  APs with unified `CNTVOFF_EL2` and `QOS_CLASS_USER_INTERACTIVE`; Unikraft
+  augments its VMA RB-tree for $O(\log N)$ gap search, walks fdtab bitmaps and
+  reuses sole tables across `execve` on clean APs, serializes pipes with a
+  spinlock and edge-gated `POLLOUT`, and fences signal delivery against blocking
+  polls and sleeps.
 
 ## [v0.22.0]
 

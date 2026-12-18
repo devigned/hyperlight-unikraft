@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use hyperlight_host::func::{HostFunction, Registerable, Value, ValueTuple, ValueType, Values};
@@ -46,7 +46,7 @@ struct Entry {
 /// The `fs_*` and `net_*` host functions of one sandbox, by name.
 pub struct HostCalls {
     functions: HashMap<String, Entry>,
-    pending: Mutex<PendingCalls>,
+    pending: PendingCalls,
     net: Arc<hostnet::Net>,
     runtime: tokio::runtime::Runtime,
 }
@@ -90,7 +90,7 @@ impl HostCalls {
         inbox.lock().unwrap().negotiated = true;
         let mut calls = Self {
             functions: HashMap::new(),
-            pending: Mutex::new(pending),
+            pending,
             net: net.clone(),
             runtime: tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -147,10 +147,10 @@ impl HostCalls {
                 )));
             }
         }
-        let mut pending = self.pending.lock().unwrap();
-        if !pending.is_pending() {
+        if !self.pending.is_pending() {
             return Ok(false);
         }
+        let pending = &self.pending;
         self.runtime.block_on(async {
             match tokio::time::timeout(
                 timeout,
@@ -170,7 +170,7 @@ impl HostCalls {
 
     /// Drop every host socket, as an in-place restore does.
     pub fn net_reset(&self) {
-        self.pending.lock().unwrap().clear();
+        self.pending.clear();
         self.net.reset();
     }
 }

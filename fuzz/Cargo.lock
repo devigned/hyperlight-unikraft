@@ -651,7 +651,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-common"
 version = "0.20.0"
-source = "git+https://github.com/devigned/hyperlight.git?rev=a8a3b59c0d231cd6a9cc27ff3416a4cb7d252a8f#a8a3b59c0d231cd6a9cc27ff3416a4cb7d252a8f"
+source = "git+https://github.com/devigned/hyperlight.git?rev=bc7201259258d8214a9ce19ba58f230c041dcf32#bc7201259258d8214a9ce19ba58f230c041dcf32"
 dependencies = [
  "anyhow",
  "arbitrary",
@@ -672,7 +672,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-host"
 version = "0.20.0"
-source = "git+https://github.com/devigned/hyperlight.git?rev=a8a3b59c0d231cd6a9cc27ff3416a4cb7d252a8f#a8a3b59c0d231cd6a9cc27ff3416a4cb7d252a8f"
+source = "git+https://github.com/devigned/hyperlight.git?rev=bc7201259258d8214a9ce19ba58f230c041dcf32#bc7201259258d8214a9ce19ba58f230c041dcf32"
 dependencies = [
  "anyhow",
  "bindgen",

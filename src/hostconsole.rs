@@ -230,7 +230,7 @@ impl Request {
     pub(crate) fn submit(
         self,
         console: &Arc<Console>,
-        inbox: &Arc<Mutex<async_calls::Inbox>>,
+        inbox: &Arc<async_calls::InboxMutex>,
         profile: &Arc<Profile>,
     ) -> anyhow::Result<u64> {
         match self {
@@ -313,7 +313,7 @@ mod tests {
     #[tokio::test]
     async fn cancelled_output_is_not_replayed_by_its_successor() {
         let console = Arc::new(Console::new(1024, false, false));
-        let mut engine = async_calls::PendingCalls::default();
+        let engine = async_calls::PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         Request::Write(Stream::Out, b"first".to_vec())
             .submit(&console, &engine.inbox, &Profile::new())
@@ -324,7 +324,7 @@ mod tests {
         Request::Write(Stream::Err, b"last".to_vec())
             .submit(&console, &engine.inbox, &Profile::new())
             .unwrap();
-        engine.inbox.lock().unwrap().cancel(cancelled);
+        crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, cancelled);
         futures::future::poll_fn(|cx| engine.poll_batch(cx))
             .await
             .unwrap();

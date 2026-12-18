@@ -3,17 +3,17 @@
 
 // The SMP guest ELFs a `smp-embedded-guest` build embeds:
 // - Linux and Windows x86-64: the stripped unified CPL0 elfloader
-//   (`0787ee72…`, 1,032,024 bytes).
-// - macOS aarch64: the debug-stripped arm64 SMP elfloader (`3309f1c5…`, 1,210,968 bytes).
+//   (`2c2e2fba…`, 1,052,632 bytes).
+// - macOS aarch64: the debug-stripped arm64 SMP elfloader (`f03aeefa…`, 1,229,448 bytes).
 // Shared by build.rs, which verifies the build input, and the library, which
 // names the Linux x86-64 KVM stopped-move profile.
 pub const SMP_CPL0_ELF_SHA256: &str =
-    "0787ee72ce532896dde1049926fec8d459a07b47f14e73e90ae45d396e50f773";
-pub const SMP_CPL0_ELF_SIZE: usize = 1_032_024;
+    "2c2e2fba7d57e4c3e9fa3c019f8fd689eee08bd93069201f16d7aa2dd6fb026a";
+pub const SMP_CPL0_ELF_SIZE: usize = 1_052_632;
 
 pub const SMP_ARM64_ELF_SHA256: &str =
-    "3309f1c5256a40cc43a7fc8b9c3bc1611c4c0dea92f8731745ebf66296b638cf";
-pub const SMP_ARM64_ELF_SIZE: usize = 1_210_968;
+    "f03aeefa5fad48723497775e752bf1f1d158324bbba692d2c65812957da13c20";
+pub const SMP_ARM64_ELF_SIZE: usize = 1_229_448;
 
 #[allow(dead_code)]
 const fn parse_sha256_hex(hex_str: &str) -> [u8; 32] {

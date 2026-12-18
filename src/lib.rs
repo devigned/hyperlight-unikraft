@@ -438,7 +438,7 @@ const HOST_CALL_ERR: u8 = 1;
 /// (the quickjs driver builds its `host:` modules from it).
 fn dispatch_host_call(
     table: &HostFunctionTable,
-    inbox: &Mutex<async_calls::Inbox>,
+    inbox: &async_calls::InboxMutex,
     name: &str,
     args: &[u8],
 ) -> Vec<u8> {
@@ -1909,7 +1909,7 @@ fn read_stdin(cancel: &StdinCanceller) -> std::io::Result<Vec<u8>> {
 }
 
 fn async_host_call_init(
-    inbox: &Mutex<async_calls::Inbox>,
+    inbox: &async_calls::InboxMutex,
     version: u64,
 ) -> hyperlight_host::Result<u64> {
     if version != async_calls::VERSION {
@@ -1962,7 +1962,8 @@ pub(crate) struct GuestConfig {
     result: Arc<Mutex<Option<Vec<u8>>>>,
     /// The embedder's functions, served through `HostCall`.
     host_functions: HostFunctionTable,
-    async_inbox: Arc<Mutex<async_calls::Inbox>>,
+    async_inbox: Arc<async_calls::InboxMutex>,
+    async_calls: Arc<async_calls::PendingCalls>,
     halt_failed: std::sync::atomic::AtomicBool,
     /// What those events add up to.
     guest: Mutex<Guest>,
@@ -2005,6 +2006,8 @@ impl GuestConfig {
             ),
             None => Arc::new(hostnet::Net::disabled()),
         };
+        let async_inbox = async_calls::new_shared_inbox();
+        let async_calls = Arc::new(async_calls::PendingCalls::new(async_inbox.clone()));
         Self {
             cmdline,
             scratch_size,
@@ -2019,7 +2022,8 @@ impl GuestConfig {
             events: Arc::new(Mutex::new(Vec::new())),
             result: Arc::new(Mutex::new(None)),
             host_functions: HostFunctionTable::default(),
-            async_inbox: Arc::default(),
+            async_inbox,
+            async_calls,
             halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
@@ -2461,6 +2465,15 @@ impl GuestConfig {
                 .map_err(|error| HyperlightError::Error(error.to_string()))
             },
         )?;
+        let calls = self.async_calls.clone();
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "AsyncHostCallPoll",
+            crate::concurrent_host_fn!(move || -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("AsyncHostCallPoll");
+                calls.poll_host_call().map_err(HyperlightError::Error)
+            }),
+        )?;
         let events = self.events.clone();
         let prof = self.profile.clone();
         target.register_host_function(
@@ -2524,20 +2537,95 @@ impl GuestConfig {
     where
         Args: hyperlight_host::func::ValueTuple,
     {
+        #[cfg(not(loom))]
+        {
+            self.enter_with_reactor(sandbox, None, name, args)
+        }
+        #[cfg(loom)]
+        {
+            self.enter_core(sandbox, name, args)
+        }
+    }
+
+    #[cfg(not(loom))]
+    fn enter_with_reactor<Args>(
+        &self,
+        sandbox: &mut Sandbox,
+        reactor: Option<&async_calls::SmpReactor>,
+        name: &str,
+        args: Args,
+    ) -> Result<Yield>
+    where
+        Args: hyperlight_host::func::ValueTuple,
+    {
         // An entry starts with an empty inbox: a previous one that failed
         // in the hypervisor may have left events behind.
         self.events.lock().unwrap().clear();
-        let report = match self
-            .profile
-            .entry(name, || sandbox.call::<Vec<u8>>(name, args))
-        {
-            Ok(report) => report,
+        let report_res = {
+            let _reactor_guard = reactor.map(|r| r.arm_step(Arc::new(sandbox.smp_wake_handle())));
+            self.profile
+                .entry(name, || sandbox.call::<Vec<u8>>(name, args))
+        };
+        let report = match report_res {
+            Ok(report) => {
+                if name == "step_async" {
+                    use crate::async_calls::SharedInboxExt;
+                    self.async_inbox.retire_in_flight_step();
+                }
+                report
+            }
             Err(e) => {
+                let reactor_err = if reactor.is_some() {
+                    self.async_calls.take_error()
+                } else {
+                    None
+                };
                 // A guest stopped short (an abort, a crash, a cancel) poisons
                 // the sandbox: its timeline ends here, and any pending async
                 // calls or cut-short console character end with it.  A call
                 // refused before the guest ran (too large for H2G, say) leaves
                 // it going, and both intact.
+                self.finish_entry_error(
+                    sandbox.status().is_poisoned() || sandbox.status().is_unrecoverable(),
+                );
+                if let Some(err) = reactor_err {
+                    return Err(Error::Wait(err));
+                }
+                return Err(e.into());
+            }
+        };
+        if !report.is_empty()
+            && let Err(error) = self.accept_halt_report(&report)
+        {
+            self.halt_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.async_calls.clear();
+            self.console.finish();
+            return Err(Error::Wait(std::io::Error::other(error.to_string())));
+        }
+        let yielded = self.absorb()?;
+        debug!(?yielded, name, "entry");
+        Ok(yielded)
+    }
+
+    #[cfg(loom)]
+    fn enter_core<Args>(&self, sandbox: &mut Sandbox, name: &str, args: Args) -> Result<Yield>
+    where
+        Args: hyperlight_host::func::ValueTuple,
+    {
+        self.events.lock().unwrap().clear();
+        let report = match self
+            .profile
+            .entry(name, || sandbox.call::<Vec<u8>>(name, args))
+        {
+            Ok(report) => {
+                if name == "step_async" {
+                    use crate::async_calls::SharedInboxExt;
+                    self.async_inbox.retire_in_flight_step();
+                }
+                report
+            }
+            Err(e) => {
                 self.finish_entry_error(
                     sandbox.status().is_poisoned() || sandbox.status().is_unrecoverable(),
                 );
@@ -2549,7 +2637,7 @@ impl GuestConfig {
         {
             self.halt_failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.async_inbox.lock().unwrap().clear();
+            self.async_calls.clear();
             self.console.finish();
             return Err(Error::Wait(std::io::Error::other(error.to_string())));
         }
@@ -2560,7 +2648,7 @@ impl GuestConfig {
 
     fn finish_entry_error(&self, terminal_timeline: bool) {
         if terminal_timeline {
-            self.async_inbox.lock().unwrap().clear();
+            self.async_calls.clear();
             self.console.finish();
         }
     }
@@ -4343,9 +4431,14 @@ impl SandboxBuilder {
                 _ => None,
             }
         };
+        #[cfg(not(loom))]
+        let smp_reactor = build_smp_reactor(vcpus, &cfg)?;
+        let async_calls = cfg.async_calls.clone();
         let mut app = AppSandbox {
+            #[cfg(not(loom))]
+            smp_reactor,
             sandbox,
-            async_calls: async_calls::PendingCalls::new(cfg.async_inbox.clone()),
+            async_calls,
             config: cfg,
             exited,
             pending: None,
@@ -4503,9 +4596,14 @@ impl SandboxBuilder {
             f(sandbox.interrupt_handle());
         }
         let pending = apply_restored_paused_state(&cfg, state);
+        #[cfg(not(loom))]
+        let smp_reactor = build_smp_reactor(vcpus, &cfg)?;
+        let async_calls = cfg.async_calls.clone();
         let mut app = AppSandbox {
+            #[cfg(not(loom))]
+            smp_reactor,
             sandbox,
-            async_calls: async_calls::PendingCalls::new(cfg.async_inbox.clone()),
+            async_calls,
             config: cfg,
             exited: None,
             pending,
@@ -4669,6 +4767,24 @@ fn capture_paused_guest_state(
     }
 }
 
+#[cfg(not(loom))]
+fn build_smp_reactor(vcpus: u32, cfg: &GuestConfig) -> Result<Option<async_calls::SmpReactor>> {
+    if vcpus <= 1 {
+        return Ok(None);
+    }
+    let reactor = async_calls::SmpReactor::new(cfg.async_calls.clone()).map_err(Error::Wait)?;
+    cfg.net
+        .set_reactor_runtime(reactor.runtime_handle().clone());
+    Ok(Some(reactor))
+}
+
+#[cfg(not(loom))]
+impl async_calls::PvIrqWaker for hyperlight_host::SmpWakeHandle {
+    fn signal_pv_irq(&self, vcpu_id: usize, vector: u8) -> bool {
+        Self::signal_pv_irq(self, vcpu_id, vector).unwrap_or(false)
+    }
+}
+
 fn apply_restored_paused_state(config: &GuestConfig, state: PausedGuestState) -> Option<Yield> {
     config.async_inbox.lock().unwrap().negotiated = state.async_negotiated;
     *config.guest.lock().unwrap() = state.guest;
@@ -4677,20 +4793,21 @@ fn apply_restored_paused_state(config: &GuestConfig, state: PausedGuestState) ->
 }
 
 fn prepare_paused_resume(
-    async_calls: &mut async_calls::PendingCalls,
+    async_calls: &async_calls::PendingCalls,
     config: &GuestConfig,
     dead_timeline: bool,
 ) {
     if dead_timeline {
+        use crate::async_calls::SharedInboxExt;
         async_calls.clear();
-        config.async_inbox.lock().unwrap().clear();
+        config.async_inbox.clear_inbox();
         config.hostfs.reset();
         config.net.reset();
     }
 }
 
 fn apply_resumed_paused_state(
-    async_calls: &mut async_calls::PendingCalls,
+    async_calls: &async_calls::PendingCalls,
     config: &GuestConfig,
     exited: &mut Option<Yield>,
     pending: &mut Option<Yield>,
@@ -4802,6 +4919,10 @@ impl PausedMachine {
 /// bring it back.  Dropping the sandbox tears
 /// the VM down and releases every host socket it held.
 pub struct AppSandbox {
+    /// Joined first on drop so background polling stops before the VM or
+    /// host tables tear down.
+    #[cfg(not(loom))]
+    smp_reactor: Option<async_calls::SmpReactor>,
     sandbox: Sandbox,
     config: GuestConfig,
     /// The [`Yield::Exited`] the guest process ended with, once it has;
@@ -4814,7 +4935,7 @@ pub struct AppSandbox {
     /// clean ([`dirty_bytes`](Self::dirty_bytes)): after the resume entry,
     /// so that what the kernel writes to resume is not the guest's.
     clean_scratch_bytes: u64,
-    async_calls: async_calls::PendingCalls,
+    async_calls: Arc<async_calls::PendingCalls>,
     async_poisoned: bool,
     vcpus: u32,
     cpl0_syscalls: bool,
@@ -4837,9 +4958,11 @@ impl Drop for AsyncDriveDropGuard<'_> {
 }
 
 impl Drop for AppSandbox {
-    /// Releases a `ReadStdin` waiting on a vCPU before the sandbox, which
-    /// is dropped first, has to stop that vCPU.
+    /// Stops the background SMP reactor and releases any `ReadStdin` waiting
+    /// on a vCPU before `sandbox` tears down.
     fn drop(&mut self) {
+        #[cfg(not(loom))]
+        drop(self.smp_reactor.take());
         self.config
             .stdin_cancel
             .0
@@ -4889,7 +5012,7 @@ impl AppSandbox {
     /// VM entries remain synchronous; an executor timeout cannot interrupt
     /// a CPU-bound guest. Use [`interrupt_handle`](Self::interrupt_handle).
     pub async fn run(&mut self, exec: impl Into<Exec>) -> Result<()> {
-        self.submit(exec)?;
+        self.submit_inner(exec, true)?;
         loop {
             match self.step().await? {
                 Yield::CallDone => return Ok(()),
@@ -4981,7 +5104,18 @@ impl AppSandbox {
         // Interest in a socket needs a wait the guest submits; an unrelated
         // call still pending must not keep that wait from being asked for.
         if self.config.net.needs_async_wait() {
+            #[cfg(not(loom))]
+            let yielded = self.config.enter_with_reactor(
+                &mut self.sandbox,
+                self.smp_reactor.as_ref(),
+                "step",
+                (),
+            )?;
+            #[cfg(loom)]
             let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
+            if let Some(err) = self.async_calls.take_error() {
+                return Err(Error::Wait(err));
+            }
             if !matches!(self.note(yielded), Yield::Blocked { .. }) {
                 return Ok(yielded);
             }
@@ -5000,23 +5134,54 @@ impl AppSandbox {
             }
             return Ok(Yield::Blocked { until: None });
         }
+        #[cfg(not(loom))]
+        let completed = if let Some(reactor) = &self.smp_reactor {
+            reactor.wait_batch().await.map_err(Error::Wait)? == async_calls::Wake::Calls
+        } else {
+            poll_fn(|cx| self.async_calls.poll_batch(cx))
+                .await
+                .map_err(Error::Wait)?
+                == async_calls::Wake::Calls
+        };
+        #[cfg(loom)]
         let completed = poll_fn(|cx| self.async_calls.poll_batch(cx))
             .await
             .map_err(Error::Wait)?
             == async_calls::Wake::Calls;
         let result = if completed {
-            self.config.enter(
+            #[cfg(not(loom))]
+            let res = self.config.enter_with_reactor(
+                &mut self.sandbox,
+                self.smp_reactor.as_ref(),
+                "step_async",
+                (self.async_calls.take_batch(),),
+            );
+            #[cfg(loom)]
+            let res = self.config.enter(
                 &mut self.sandbox,
                 "step_async",
                 (self.async_calls.take_batch(),),
-            )
+            );
+            res
         } else {
-            self.config.enter(&mut self.sandbox, "step", ())
+            #[cfg(not(loom))]
+            let res = self.config.enter_with_reactor(
+                &mut self.sandbox,
+                self.smp_reactor.as_ref(),
+                "step",
+                (),
+            );
+            #[cfg(loom)]
+            let res = self.config.enter(&mut self.sandbox, "step", ());
+            res
         };
         match result {
             Ok(yielded) => {
                 if completed {
                     self.async_calls.delivered();
+                }
+                if let Some(err) = self.async_calls.take_error() {
+                    return Err(Error::Wait(err));
                 }
                 Ok(self.note(yielded))
             }
@@ -5079,6 +5244,10 @@ impl AppSandbox {
     /// driver ([`Error::NoDriver`]), or already has a call in flight
     /// ([`Error::CallInFlight`]: the kernel serves one at a time).
     pub fn submit(&mut self, exec: impl Into<Exec>) -> Result<()> {
+        self.submit_inner(exec, false)
+    }
+
+    fn submit_inner(&mut self, exec: impl Into<Exec>, arm_reactor: bool) -> Result<()> {
         self.check_ready()?;
         self.ensure_running()?;
         // The kernel would reject it too (nothing reads /dev/hlcall);
@@ -5110,10 +5279,23 @@ impl AppSandbox {
                 Ok(())
             }
         };
+        #[cfg(not(loom))]
+        let reactor = arm_reactor.then_some(self.smp_reactor.as_ref()).flatten();
+        #[cfg(loom)]
+        let _ = arm_reactor;
         let yielded = match exec.into() {
             Exec::Code(code) => {
                 fits(code.len())?;
-                self.config.enter(&mut self.sandbox, "Exec", (code, env))?
+                #[cfg(not(loom))]
+                let y = self.config.enter_with_reactor(
+                    &mut self.sandbox,
+                    reactor,
+                    "Exec",
+                    (code, env),
+                )?;
+                #[cfg(loom)]
+                let y = self.config.enter(&mut self.sandbox, "Exec", (code, env))?;
+                y
             }
             Exec::File(path) => {
                 let code = std::fs::read_to_string(&path).map_err(|source| Error::Script {
@@ -5121,22 +5303,54 @@ impl AppSandbox {
                     source,
                 })?;
                 fits(code.len())?;
-                self.config.enter(&mut self.sandbox, "Exec", (code, env))?
+                #[cfg(not(loom))]
+                let y = self.config.enter_with_reactor(
+                    &mut self.sandbox,
+                    reactor,
+                    "Exec",
+                    (code, env),
+                )?;
+                #[cfg(loom)]
+                let y = self.config.enter(&mut self.sandbox, "Exec", (code, env))?;
+                y
             }
             // Dispatched under its own name so the driver runs the named
             // guest file (empty command → its conventional entrypoint)
             // rather than treating the payload as inline code.
             Exec::Guest(cmd) => {
                 fits(cmd.len())?;
-                self.config
-                    .enter(&mut self.sandbox, "GuestExec", (cmd, env))?
+                #[cfg(not(loom))]
+                let y = self.config.enter_with_reactor(
+                    &mut self.sandbox,
+                    reactor,
+                    "GuestExec",
+                    (cmd, env),
+                )?;
+                #[cfg(loom)]
+                let y = self
+                    .config
+                    .enter(&mut self.sandbox, "GuestExec", (cmd, env))?;
+                y
             }
             Exec::Call { function, input } => {
                 fits(function.len() + input.len())?;
-                self.config
-                    .enter(&mut self.sandbox, "Call", (function, input, env))?
+                #[cfg(not(loom))]
+                let y = self.config.enter_with_reactor(
+                    &mut self.sandbox,
+                    reactor,
+                    "Call",
+                    (function, input, env),
+                )?;
+                #[cfg(loom)]
+                let y = self
+                    .config
+                    .enter(&mut self.sandbox, "Call", (function, input, env))?;
+                y
             }
         };
+        if arm_reactor && let Some(err) = self.async_calls.take_error() {
+            return Err(Error::Wait(err));
+        }
         match self.note(yielded) {
             Yield::Blocked { .. } => {}
             terminal => self.pending = Some(terminal),
@@ -5517,7 +5731,7 @@ impl AppSandbox {
                 .config
                 .halt_failed
                 .load(std::sync::atomic::Ordering::Relaxed);
-        prepare_paused_resume(&mut self.async_calls, &self.config, dead_timeline);
+        prepare_paused_resume(&self.async_calls, &self.config, dead_timeline);
         let PausedMachine {
             inner,
             state,
@@ -5526,7 +5740,7 @@ impl AppSandbox {
         } = paused;
         self.sandbox.resume_paused_kvm_smp(inner)?;
         apply_resumed_paused_state(
-            &mut self.async_calls,
+            &self.async_calls,
             &self.config,
             &mut self.exited,
             &mut self.pending,
@@ -7088,7 +7302,10 @@ mod tests {
             .submit_reply(std::future::pending())
             .unwrap();
         assert!(!guard());
-        config.async_inbox.lock().unwrap().cancel(id);
+        {
+            use crate::async_calls::SharedInboxExt;
+            config.async_inbox.cancel_id(id);
+        }
         assert!(guard());
     }
 
@@ -7096,14 +7313,14 @@ mod tests {
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "0787ee72ce532896dde1049926fec8d459a07b47f14e73e90ae45d396e50f773"
+            "2c2e2fba7d57e4c3e9fa3c019f8fd689eee08bd93069201f16d7aa2dd6fb026a"
         );
-        assert_eq!(SMP_CPL0_ELF_SIZE, 1_032_024);
+        assert_eq!(SMP_CPL0_ELF_SIZE, 1_052_632);
         assert_eq!(
             SMP_ARM64_ELF_SHA256,
-            "3309f1c5256a40cc43a7fc8b9c3bc1611c4c0dea92f8731745ebf66296b638cf"
+            "f03aeefa5fad48723497775e752bf1f1d158324bbba692d2c65812957da13c20"
         );
-        assert_eq!(SMP_ARM64_ELF_SIZE, 1_210_968);
+        assert_eq!(SMP_ARM64_ELF_SIZE, 1_229_448);
         let hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
             .elf_sha256()
             .iter()
@@ -7152,7 +7369,7 @@ mod tests {
         config.register(&mut calls).unwrap();
         calls.0["AsyncHostCallInit"](smallvec![Value::ULong(async_calls::VERSION)]).unwrap();
         let guard = config.quiescence_guard();
-        let mut async_calls = async_calls::PendingCalls::new(config.async_inbox.clone());
+        let async_calls = async_calls::PendingCalls::new(config.async_inbox.clone());
 
         let _ = config
             .async_inbox
@@ -7206,10 +7423,10 @@ mod tests {
         );
         assert!(!guard());
 
-        prepare_paused_resume(&mut async_calls, &config, false);
+        prepare_paused_resume(&async_calls, &config, false);
         assert!(!guard());
 
-        prepare_paused_resume(&mut async_calls, &config, true);
+        prepare_paused_resume(&async_calls, &config, true);
         assert!(guard());
         assert!(!async_calls.is_pending());
     }
@@ -7280,12 +7497,12 @@ mod tests {
         existing
             .halt_failed
             .store(true, std::sync::atomic::Ordering::Relaxed);
-        let mut async_calls = async_calls::PendingCalls::new(existing.async_inbox.clone());
+        let async_calls = async_calls::PendingCalls::new(existing.async_inbox.clone());
         let mut exited = Some(Yield::Exited { status: 9 });
         let mut pending = None;
         let mut async_poisoned = true;
         apply_resumed_paused_state(
-            &mut async_calls,
+            &async_calls,
             &existing,
             &mut exited,
             &mut pending,
@@ -7723,7 +7940,7 @@ mod tests {
                 next_wakeup_at: None,
             };
             let guard = config.quiescence_guard();
-            let mut async_calls = async_calls::PendingCalls::new(config.async_inbox.clone());
+            let async_calls = async_calls::PendingCalls::new(config.async_inbox.clone());
 
             let mut file_fds = Vec::new();
             let mut dir_fds = Vec::new();
@@ -7812,8 +8029,9 @@ mod tests {
                         blocking_fs.push((id, Box::new(config.hostfs.test_in_flight_guard())));
                     }
                     ModelOp::AbortBlockingFsFuture => {
+                        use crate::async_calls::SharedInboxExt;
                         let (id, worker_guard) = blocking_fs.pop().unwrap();
-                        config.async_inbox.lock().unwrap().cancel(id);
+                        config.async_inbox.cancel_id(id);
                         aborted_workers.push(worker_guard);
                     }
                     ModelOp::ExitBlockingWorker => {
@@ -7848,8 +8066,9 @@ mod tests {
                         );
                     }
                     ModelOp::CancelInbox => {
+                        use crate::async_calls::SharedInboxExt;
                         let id = plain_inbox_ids.pop().unwrap();
-                        config.async_inbox.lock().unwrap().cancel(id);
+                        config.async_inbox.cancel_id(id);
                     }
                     ModelOp::ProduceResult => {
                         *config.result.lock().unwrap() = Some(b"ok".to_vec());
@@ -7886,7 +8105,7 @@ mod tests {
                         for probe in &stale_probes {
                             assert!(!probe());
                         }
-                        prepare_paused_resume(&mut async_calls, &config, dead_timeline);
+                        prepare_paused_resume(&async_calls, &config, dead_timeline);
                         if dead_timeline {
                             file_fds.clear();
                             dir_fds.clear();
@@ -7902,7 +8121,7 @@ mod tests {
                             "destination must be quiesced when ResumePaused fires"
                         );
                         apply_resumed_paused_state(
-                            &mut async_calls,
+                            &async_calls,
                             &config,
                             &mut exited,
                             &mut pending_yield,
@@ -7926,7 +8145,7 @@ mod tests {
                 // Also verify that non-dead `prepare_paused_resume(..., false)` never
                 // discards active handles on a live unquiesced sandbox.
                 if next_model.timeline == Timeline::Live && !next_model.truly_quiesced() {
-                    prepare_paused_resume(&mut async_calls, &config, false);
+                    prepare_paused_resume(&async_calls, &config, false);
                     assert!(!guard());
                 }
 

@@ -431,7 +431,7 @@ struct GuestBind {
 }
 
 struct Socket {
-    handle: OwnedFd,
+    handle: Arc<OwnedFd>,
     meta: SockMeta,
     registration: Option<AsyncSocket>,
     /// What the guest is parked on, as learnt from its `net_poll` answers:
@@ -674,7 +674,7 @@ impl SocketTable {
         inner.sockets.insert(
             fd,
             sync_prim::Arc::new(sync_prim::Mutex::new(Socket {
-                handle: sock,
+                handle: Arc::new(sock),
                 meta: SockMeta {
                     udp,
                     peer: None,
@@ -817,7 +817,7 @@ impl Socket {
         // Replacing the old socket closes it, which frees the port for the
         // new one: binding first would fail with EADDRINUSE.
         self.registration = None;
-        self.handle = sock;
+        self.handle = Arc::new(sock);
         self.meta.peer = None;
         if let Some(addr) = bound {
             net::bind(&self.handle, &addr).map_err(from_rustix)?;
@@ -856,7 +856,7 @@ impl Socket {
         let _ = sockopt::set_socket_reuseport(&sock, reuse);
         // Replacing the old socket closes it.
         self.registration = None;
-        self.handle = sock;
+        self.handle = Arc::new(sock);
         self.meta.peer = Some(addr);
         Ok(())
     }
@@ -960,7 +960,10 @@ pub(crate) struct Net {
     /// asks for (see [`Self::bind`]); `None` binds them where it asks.
     listen_redirect: Option<IpAddr>,
     async_waiting: sync_prim::AtomicBool,
+    poll_epoch: sync_prim::AtomicU64,
     waiter: futures::task::AtomicWaker,
+    #[cfg(not(loom))]
+    reactor_runtime: std::sync::OnceLock<tokio::runtime::Handle>,
 }
 
 impl Drop for Net {
@@ -987,7 +990,10 @@ impl Net {
             listen_ports,
             listen_redirect: None,
             async_waiting: sync_prim::AtomicBool::new(false),
+            poll_epoch: sync_prim::AtomicU64::new(0),
             waiter: futures::task::AtomicWaker::new(),
+            #[cfg(not(loom))]
+            reactor_runtime: std::sync::OnceLock::new(),
         }
     }
 
@@ -1008,8 +1014,16 @@ impl Net {
             listen_ports: None,
             listen_redirect: None,
             async_waiting: sync_prim::AtomicBool::new(false),
+            poll_epoch: sync_prim::AtomicU64::new(0),
             waiter: futures::task::AtomicWaker::new(),
+            #[cfg(not(loom))]
+            reactor_runtime: std::sync::OnceLock::new(),
         }
+    }
+
+    #[cfg(not(loom))]
+    pub(crate) fn set_reactor_runtime(&self, handle: tokio::runtime::Handle) {
+        let _ = self.reactor_runtime.set(handle);
     }
 
     #[cfg(loom)]
@@ -1021,8 +1035,16 @@ impl Net {
     fn socket_io<'a>(&self, entry: &'a mut Socket, fd: i32) -> Res<Option<&'a AsyncSocketIo>> {
         // Boot, submit and restore can enter the guest outside a runtime.
         // They do immediate I/O only; queued futures wait for the next step.
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-            return Ok(None);
+        // On SMP sandboxes, bind every vCPU's non-blocking Tokio I/O to the
+        // dedicated reactor runtime so APs clear cached readiness and BSP
+        // never replaces the reactor's AsyncSocket registration.
+        let (runtime_id, _enter_guard) = if let Some(handle) = self.reactor_runtime.get() {
+            (handle.id(), Some(handle.enter()))
+        } else {
+            let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+                return Ok(None);
+            };
+            (runtime.id(), None)
         };
         let meta = entry.meta;
         let protocol = if meta.udp {
@@ -1041,7 +1063,7 @@ impl Net {
         if !standard || meta.listening || (!established && entry.registration.is_none()) {
             return Ok(None);
         }
-        let socket = entry.register(runtime.id()).map_err(|error| {
+        let socket = entry.register(runtime_id).map_err(|error| {
             tracing::warn!(%error, fd, "cannot register socket for asynchronous I/O");
             errno::from_io(&error)
         })?;
@@ -1081,7 +1103,7 @@ impl Net {
         sock: &SocketRef,
         dest: Option<(SocketAddr, bool)>,
         slow_check: bool,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
         check: impl FnOnce(&Self) -> Res<()> + Send + 'static,
         io: impl FnOnce(&Self, &SocketRef) -> i32 + Send + 'static,
     ) -> Vec<u8> {
@@ -1160,7 +1182,7 @@ impl Net {
         self: &Arc<Self>,
         fd: i32,
         addr: SocketAddr,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
     ) -> Vec<u8> {
         let sock = match self.table.get(fd) {
             Ok(sock) => sock,
@@ -1186,7 +1208,7 @@ impl Net {
         self: &Arc<Self>,
         fd: i32,
         data: Vec<u8>,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
     ) -> Vec<u8> {
         let sock = match self.table.get(fd) {
             Ok(sock) => sock,
@@ -1212,7 +1234,7 @@ impl Net {
         fd: i32,
         data: Vec<u8>,
         addr: SocketAddr,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
     ) -> Vec<u8> {
         let sock = match self.table.get(fd) {
             Ok(sock) => sock,
@@ -1968,31 +1990,29 @@ impl Net {
     /// reports `POLLNVAL`.
     fn poll(&self, entries: &[(i32, i16)], timeout_ms: i32) -> (i32, Vec<i16>) {
         let _poll_guard = self.table.op_guard();
+        self.poll_epoch.fetch_add(1, Ordering::AcqRel);
         let mut revents = vec![0i16; entries.len()];
         // Each socket is locked alone and briefly: the wait itself runs on
-        // duplicates of the handles, with no lock held, so a wait on one
-        // vCPU never stalls another's calls on the same sockets.
+        // cloned Arc<OwnedFd> references with no lock held, so a poll on one
+        // vCPU neither calls dup/close nor stalls another's calls on the same
+        // sockets.
         let mut handles = Vec::with_capacity(entries.len());
         let mut index = Vec::with_capacity(entries.len());
         let mut invalid = 0i32;
         let mut buffered = false;
         let mut seqs = vec![0u64; entries.len()];
         for (i, &(fd, events)) in entries.iter().enumerate() {
-            let dup = match self.table.get(fd) {
+            let handle = match self.table.get(fd) {
                 Ok(sock) => {
                     let mut s = lock(&sock);
                     buffered |= events & POLLIN != 0 && s.has_accepted();
                     s.poll_seq += 1;
                     seqs[i] = s.poll_seq;
-                    match s.handle.try_clone() {
-                        Ok(h) => Some(h),
-                        // Host descriptor exhaustion is not an invalid guest fd.
-                        Err(_) => return (-errno::EMFILE, revents),
-                    }
+                    Some(Arc::clone(&s.handle))
                 }
                 Err(_) => None,
             };
-            match dup {
+            match handle {
                 Some(h) => {
                     handles.push(h);
                     index.push(i);
@@ -2029,7 +2049,7 @@ impl Net {
         let mut fds: Vec<PollFd<'_>> = handles
             .iter()
             .zip(&index)
-            .map(|(h, &i)| PollFd::new(h, poll_flags(entries[i].1)))
+            .map(|(h, &i)| PollFd::new(h.as_ref(), poll_flags(entries[i].1)))
             .collect();
         let mut ready = match rustix::event::poll(&mut fds, Some(&timeout)) {
             Ok(ready) => {
@@ -2087,7 +2107,16 @@ impl Net {
             .any(|(_, s)| !lock(&s).interests.is_empty())
     }
 
+    #[cfg(all(test, not(hluk_loom)))]
     fn poll_ready(&self, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        self.poll_ready_inner(cx, true).map_ok(|_| ())
+    }
+
+    fn poll_ready_inner(
+        &self,
+        cx: &mut Context<'_>,
+        clear_on_ready: bool,
+    ) -> Poll<std::io::Result<Option<(i32, SocketRef, PollFlags)>>> {
         self.waiter.register(cx.waker());
         let sockets: Vec<_> = self
             .table
@@ -2096,15 +2125,15 @@ impl Net {
             .filter(|(_, s)| !lock(s).interests.is_empty())
             .collect();
         if sockets.is_empty() {
-            return Poll::Ready(Ok(()));
+            return Poll::Ready(Ok(None));
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(std::io::Error::other)?
             .id();
         // Every poll is non-blocking; registrations cannot outlive or race
         // replacement of their owning entry while its lock is held.
-        for (_, socket) in sockets {
-            let mut socket = lock(&socket);
+        for (fd, socket_ref) in sockets {
+            let mut socket = lock(&socket_ref);
             if socket.interests.is_empty() {
                 continue;
             }
@@ -2118,8 +2147,15 @@ impl Net {
                 if socket.interests.contains(events)
                     && let Poll::Ready(result) = registration.poll_ready(&socket.handle, cx, events)
                 {
-                    socket.interests.remove(events);
-                    return Poll::Ready(result);
+                    return match result {
+                        Ok(()) => {
+                            if clear_on_ready {
+                                socket.interests.remove(events);
+                            }
+                            Poll::Ready(Ok(Some((fd, socket_ref.clone(), events))))
+                        }
+                        Err(err) => Poll::Ready(Err(err)),
+                    };
                 }
             }
         }
@@ -2182,7 +2218,7 @@ impl Net {
         ))
     }
 
-    fn wait_reply(self: &Arc<Self>, inbox: &Arc<Mutex<crate::async_calls::Inbox>>) -> Vec<u8> {
+    fn wait_reply(self: &Arc<Self>, inbox: &Arc<crate::async_calls::InboxMutex>) -> Vec<u8> {
         if !self.has_waitable() {
             return int_reply(0);
         }
@@ -2190,20 +2226,55 @@ impl Net {
             tracing::warn!("duplicate asynchronous network wait");
             return int_reply(-errno::EBUSY);
         };
-        let cancelled = wait.clone();
+        let submit_epoch = self.poll_epoch.load(Ordering::Acquire);
+        let net_weak = wait.0.clone();
+        let consumed: sync_prim::Arc<sync_prim::Mutex<Option<(i32, SocketRef, PollFlags)>>> =
+            sync_prim::Arc::new(sync_prim::Mutex::new(None));
+        let consumed_fut = consumed.clone();
+        let wait_err = wait.clone();
         let reply = async move {
-            futures::future::poll_fn(|cx| match wait.0.upgrade() {
-                Some(net) => net.poll_ready(cx),
-                None => Poll::Ready(Ok(())),
+            // Defer clearing `socket.interests` until `on_deliver`, gated on
+            // `poll_epoch == submit_epoch`: if the guest cancelled this wait
+            // (`on_cancel`) or already ran a newer `net_poll` before this
+            // completion drained (`hl_async_deliver` skips `!w`), the newer
+            // probe's interests stay intact for the successor `net_wait_async`.
+            let res = futures::future::poll_fn(|cx| match net_weak.upgrade() {
+                Some(net) => net.poll_ready_inner(cx, false),
+                None => Poll::Ready(Ok(None)),
             })
-            .await?;
-            Ok(int_reply(1))
+            .await;
+            match res {
+                Ok(hit) => {
+                    *consumed_fut.lock().unwrap_or_else(|e| e.into_inner()) = hit;
+                    Ok(int_reply(1))
+                }
+                Err(err) => {
+                    drop(wait_err);
+                    Err(err)
+                }
+            }
         };
-        match inbox
-            .lock()
-            .unwrap()
-            .submit_tracked_reply(reply, move || drop(cancelled), || {})
-        {
+        let wait_cancel = wait.clone();
+        let on_deliver = move || {
+            if let Some((fd, sock_ref, events)) =
+                consumed.lock().unwrap_or_else(|e| e.into_inner()).take()
+                && let Some(net) = wait.0.upgrade()
+                && net.poll_epoch.load(Ordering::Acquire) == submit_epoch
+                && let Ok(cur) = net.table.get(fd)
+                && sync_prim::Arc::ptr_eq(&cur, &sock_ref)
+            {
+                let mut sock = lock(&sock_ref);
+                if !sock.revoked() {
+                    sock.interests.remove(events);
+                }
+            }
+            drop(wait);
+        };
+        match inbox.lock().unwrap().submit_tracked_reply(
+            reply,
+            move || drop(wait_cancel),
+            on_deliver,
+        ) {
             Ok(id) => crate::async_calls::pending_reply(id),
             Err(error) => {
                 tracing::warn!(%error, "cannot queue asynchronous network wait");
@@ -2551,7 +2622,7 @@ impl Net {
     pub(crate) fn async_reply(
         self: &Arc<Self>,
         request: AsyncRequest,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
         profile: &Arc<crate::profile::Profile>,
     ) -> Vec<u8> {
         match request {
@@ -2633,7 +2704,7 @@ pub(crate) fn register(
     target: &mut impl Registerable,
     net: &Arc<Net>,
     profile: &Arc<crate::profile::Profile>,
-    inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+    inbox: &Arc<crate::async_calls::InboxMutex>,
 ) -> hyperlight_host::Result<()> {
     let net = net.clone();
     let n = net.clone();
@@ -3110,7 +3181,7 @@ mod tests {
                 // accept would then fail with EAGAIN.
                 wait(&net, listener, POLLIN);
                 let baseline = net.table.len();
-                let mut engine = PendingCalls::default();
+                let engine = PendingCalls::default();
                 engine.inbox.lock().unwrap().negotiated = true;
                 let request = if accept {
                     SocketRequest::Accept(listener)
@@ -3126,7 +3197,7 @@ mod tests {
                 let id = u64::from_le_bytes(reply[1..].try_into().unwrap());
                 assert_eq!(net.table.len(), baseline, "submission must be lazy");
                 if outcome == "unpolled" {
-                    engine.inbox.lock().unwrap().cancel(id);
+                    crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id);
                     engine.clear();
                     assert_eq!(net.table.len(), baseline);
                     continue;
@@ -3135,15 +3206,24 @@ mod tests {
                     poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
                     Wake::Calls
                 );
-                let bytes = engine.take_batch();
-                let fd = i32::from_le_bytes(bytes[21..25].try_into().unwrap());
+                let staged = engine.batch();
+                let fd = i32::from_le_bytes(staged[21..25].try_into().unwrap());
                 assert!(fd >= 0);
                 assert_eq!(net.table.len(), baseline + 1);
                 match outcome {
-                    "cancel" => engine.inbox.lock().unwrap().cancel(id),
-                    "clear" => engine.clear(),
-                    "drop" => drop(engine),
+                    "cancel" => {
+                        crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id);
+                    }
+                    "clear" => {
+                        engine.take_batch();
+                        engine.clear();
+                    }
+                    "drop" => {
+                        engine.take_batch();
+                        drop(engine);
+                    }
                     "deliver" => {
+                        engine.take_batch();
                         engine.delivered();
                         engine.clear();
                         assert_eq!(net.table.len(), baseline + 1);
@@ -3178,7 +3258,7 @@ mod tests {
         for polled in [false, true] {
             let net = open_net();
             let fd = tcp(&net);
-            let mut engine = PendingCalls::default();
+            let engine = PendingCalls::default();
             engine.inbox.lock().unwrap().negotiated = true;
             let reply = net.async_reply(
                 AsyncRequest::Socket(SocketRequest::Close(fd)),
@@ -3189,7 +3269,7 @@ mod tests {
             if polled {
                 poll_fn(|cx| engine.poll_batch(cx)).await.unwrap();
             }
-            engine.inbox.lock().unwrap().cancel(id);
+            crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id);
             assert!(!net.table.contains_key(&fd));
             engine.clear();
         }
@@ -3201,12 +3281,12 @@ mod tests {
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
         net.poll(&[(fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let first = net.wait_reply(&engine.inbox);
         let id = u64::from_le_bytes(first[1..].try_into().unwrap());
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
-        engine.inbox.lock().unwrap().cancel(id);
+        crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id);
         let next = net.wait_reply(&engine.inbox);
         assert_eq!(next[0], 2);
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
@@ -3234,7 +3314,7 @@ mod tests {
             NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap()),
             None,
         ));
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let called = Arc::new(AtomicBool::new(false));
         let operation = called.clone();
@@ -3444,7 +3524,7 @@ mod tests {
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
         net.poll(&[(fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         queue_network(&net, &engine);
         assert!(
             poll_fn(|cx| engine.poll_batch(cx))
@@ -3574,7 +3654,7 @@ mod tests {
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
         net.poll(&[(fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         queue_network(&net, &engine);
 
         assert_eq!(net.wait_reply(&engine.inbox), int_reply(-errno::EBUSY));
@@ -3669,7 +3749,7 @@ mod tests {
             None,
         ));
         let addr = "192.0.2.1:9".parse().unwrap();
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -3715,7 +3795,7 @@ mod tests {
             NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap()),
             None,
         ));
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let addr = "192.0.2.1:9".parse().unwrap();
         for close in [false, true] {
@@ -3779,7 +3859,7 @@ mod tests {
     /// Polls the inbox's pending calls, as the step loop does.
     fn drive(inbox: Arc<Mutex<crate::async_calls::Inbox>>) -> tokio::task::JoinHandle<()> {
         tokio::spawn(async move {
-            let mut engine = PendingCalls::new(inbox);
+            let engine = PendingCalls::new(inbox);
             while poll_fn(|cx| engine.poll_batch(cx)).await.is_ok() {
                 engine.take_batch();
                 engine.delivered();
@@ -3854,7 +3934,7 @@ mod tests {
                 acted.store(true, Ordering::Relaxed)
             });
         }
-        let mut engine = PendingCalls::new(inbox);
+        let engine = PendingCalls::new(inbox);
         engine.clear();
         gate.store(true, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(150)).await;
@@ -3988,7 +4068,7 @@ mod tests {
             2
         );
         net.close(fd).unwrap();
-        let mut engine = PendingCalls::new(inbox);
+        let engine = PendingCalls::new(inbox);
         assert_eq!(
             poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
             Wake::Calls
@@ -4026,7 +4106,7 @@ mod tests {
             // Submission returns at once with a pending call; only that call waits.
             assert_eq!(reply[0], 2);
             assert!(started.elapsed() < Duration::from_millis(150));
-            let mut engine = PendingCalls::new(inbox);
+            let engine = PendingCalls::new(inbox);
             assert_eq!(
                 poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
                 Wake::Calls
@@ -4043,7 +4123,7 @@ mod tests {
         net.bind(fd, loopback(0)).unwrap();
         assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
         let peer = std::net::UdpSocket::bind(loopback(0)).unwrap();
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         queue_network(&net, &engine);
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
@@ -4134,7 +4214,7 @@ mod tests {
             net.bind(fd, loopback(0)).unwrap();
             let addr = net.local_addr(fd).unwrap();
             net.poll(&[(fd, POLLIN)], 0);
-            let mut engine = PendingCalls::default();
+            let engine = PendingCalls::default();
             queue_network(&net, &engine);
             let wakes = Arc::new(WakeCount::default());
             let waker = std::task::Waker::from(wakes.clone());
@@ -4200,7 +4280,7 @@ mod tests {
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
         net.poll(&[(fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         queue_network(&net, &engine);
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
         engine.clear();
@@ -4906,7 +4986,7 @@ mod tests {
         if reply[0] != 2 {
             return reply;
         }
-        let mut engine = PendingCalls::new(inbox.clone());
+        let engine = PendingCalls::new(inbox.clone());
         poll_fn(|cx| engine.poll_batch(cx)).await.unwrap();
         let batch = engine.take_batch();
         engine.delivered();
@@ -5459,7 +5539,7 @@ mod tests {
         let waiter_fd = udp(&net);
         net.bind(waiter_fd, loopback(0)).unwrap();
         net.poll(&[(waiter_fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         queue_network(&net, &engine);
         assert!(!net.is_quiesced());
         engine.clear();
@@ -5482,6 +5562,158 @@ mod tests {
         assert!(!net.is_quiesced());
         engine.clear();
         assert!(net.is_quiesced());
+    }
+
+    #[test]
+    fn poll_clones_arc_owned_fd_without_dup_and_preserves_close_semantics() {
+        let net = Arc::new(open_net());
+        let fds: Vec<i32> = (0..4)
+            .map(|_| {
+                let fd = udp(&net);
+                net.bind(fd, loopback(0)).unwrap();
+                fd
+            })
+            .collect();
+        let ptr_before: Vec<_> = fds
+            .iter()
+            .map(|&fd| {
+                let sock = net.table.get(fd).unwrap();
+                let guard = lock(&sock);
+                assert_eq!(Arc::strong_count(&guard.handle), 1);
+                Arc::as_ptr(&guard.handle) as usize
+            })
+            .collect();
+
+        let entries: Vec<(i32, i16)> = fds.iter().map(|&fd| (fd, POLLIN | POLLOUT)).collect();
+        for _ in 0..128 {
+            let (ready, revents) = net.poll(&entries, 0);
+            assert_eq!(ready, fds.len() as i32);
+            assert!(revents.iter().all(|&ev| ev & POLLOUT != 0));
+        }
+
+        for (&fd, expected_ptr) in fds.iter().zip(ptr_before) {
+            let sock = net.table.get(fd).unwrap();
+            let guard = lock(&sock);
+            assert_eq!(
+                Arc::strong_count(&guard.handle),
+                1,
+                "Arc<OwnedFd> strong count must return to 1 after poll"
+            );
+            assert_eq!(Arc::as_ptr(&guard.handle) as usize, expected_ptr);
+        }
+
+        // Exercise concurrent multi-thread `Net::poll` racing with `close` + `socket`.
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut pollers = Vec::new();
+        for _ in 0..4 {
+            let net_cl = Arc::clone(&net);
+            let entries_cl = entries.clone();
+            let bar = Arc::clone(&barrier);
+            let stop_cl = Arc::clone(&stop);
+            pollers.push(std::thread::spawn(move || {
+                bar.wait();
+                while !stop_cl.load(Ordering::Acquire) {
+                    let (_n, revents) = net_cl.poll(&entries_cl, 0);
+                    assert_eq!(revents.len(), entries_cl.len());
+                }
+            }));
+        }
+        barrier.wait();
+        for &fd in &fds[..2] {
+            net.close(fd).unwrap();
+        }
+        for _ in 0..32 {
+            let extra = udp(&net);
+            net.bind(extra, loopback(0)).unwrap();
+            let _ = net.poll(&[(extra, POLLIN | POLLOUT)], 0);
+            net.close(extra).unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        for h in pollers {
+            h.join().unwrap();
+        }
+
+        let (_n, revents) = net.poll(&entries, 0);
+        assert_eq!(revents[0], POLLNVAL);
+        assert_eq!(revents[1], POLLNVAL);
+        assert_ne!(revents[2] & POLLOUT, 0);
+        assert_ne!(revents[3] & POLLOUT, 0);
+        for &fd in &fds[2..] {
+            let sock = net.table.get(fd).unwrap();
+            assert_eq!(Arc::strong_count(&lock(&sock).handle), 1);
+            net.close(fd).unwrap();
+        }
+        assert!(net.is_quiesced());
+    }
+
+    #[tokio::test]
+    async fn cancelling_harvested_net_wait_restores_unprobed_interest_for_successor_wait() {
+        let net = open_net();
+        let fd = udp(&net);
+        net.bind(fd, loopback(0)).unwrap();
+        let peer = std::net::UdpSocket::bind(loopback(0)).unwrap();
+        let engine = PendingCalls::default();
+        engine.inbox.lock().unwrap().negotiated = true;
+
+        // Round 1: `net_poll` sees no data and arms `POLLIN`; `net_wait_async` #1 starts.
+        assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
+        let first = net.wait_reply(&engine.inbox);
+        assert_eq!(first[0], 2);
+        let id1 = u64::from_le_bytes(first[1..].try_into().unwrap());
+
+        // Guest locally interrupts Round 1 (`cancel(id1)` still buffered in guest batch)
+        // and runs Round 2's synchronous `net_poll` BEFORE peer sends.
+        assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
+
+        // Peer sends data; concurrent `SmpReactor` harvests `id1` into `ready_queue`!
+        peer.send_to(b"hello", net.local_addr(fd).unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = poll_fn(|cx| Poll::Ready(engine.poll_reactor_step(cx))).await;
+        assert!(net.async_waiting.load(Ordering::Acquire));
+
+        // Guest flushes `[cancel(id1), net_wait_async #2]`: `id1`'s `on_cancel` must
+        // restore `POLLIN` (`poll_seq` unchanged since harvest) so #2 arms and wakes!
+        crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id1);
+        assert!(!net.async_waiting.load(Ordering::Acquire));
+        assert!(net.has_waitable(), "POLLIN interest must be restored");
+
+        let second = net.wait_reply(&engine.inbox);
+        assert_eq!(second[0], 2);
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), poll_fn(|cx| engine.poll_batch(cx)))
+                .await
+                .unwrap()
+                .unwrap(),
+            Wake::Calls
+        );
+        engine.delivered();
+        assert!(!net.async_waiting.load(Ordering::Acquire));
+        assert!(
+            !net.has_waitable(),
+            "un-superseded delivery (poll_epoch == submit_epoch) clears the ready interest"
+        );
+
+        // Superseded `on_deliver` case (`"AsyncHostCallPoll"` popped `id3` after
+        // guest interrupted `id3` and ran a newer `net_poll` before data arrived):
+        assert_eq!(net.recvfrom(fd, 16).unwrap().0, b"hello");
+        assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
+        let third = net.wait_reply(&engine.inbox);
+        assert_eq!(third[0], 2);
+        // Newer `net_poll` advances `poll_epoch` before data arrives and `id3` wakes:
+        assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
+        peer.send_to(b"world", net.local_addr(fd).unwrap()).unwrap();
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = poll_fn(|cx| Poll::Ready(engine.poll_reactor_step(cx))).await;
+        assert!(!engine.poll_host_call().unwrap().is_empty());
+        assert!(
+            net.has_waitable(),
+            "superseded on_deliver (poll_epoch != submit_epoch) must preserve newer net_poll interest"
+        );
+        assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 1);
+        assert!(!net.has_waitable());
+        assert_eq!(net.recvfrom(fd, 16).unwrap().0, b"world");
+        net.close(fd).unwrap();
     }
 }
 
@@ -5743,7 +5975,13 @@ mod loom_tests {
 
             let n_accept = net.clone();
             let t_accept = loom::thread::spawn(move || {
-                let (conn_fd, peer) = n_accept.accept(srv).unwrap();
+                let (conn_fd, peer) = loop {
+                    match n_accept.accept(srv) {
+                        Ok(accepted) => break accepted,
+                        Err(errno::EAGAIN) => std::thread::yield_now(),
+                        Err(e) => panic!("unexpected accept error: {e}"),
+                    }
+                };
                 assert!(peer.is_some());
                 conn_fd
             });
