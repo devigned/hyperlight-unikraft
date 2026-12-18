@@ -7313,7 +7313,7 @@ mod tests {
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "2fb978759ab8038215ecce3c1c20351c78a77de50c23e4f46c2cf9152fc85e3e"
+            "f41b929b7ac984af330543880c99f13e51ca029de1cd80afa5ae2421f22677e1"
         );
         assert_eq!(SMP_CPL0_ELF_SIZE, 1_060_824);
         assert_eq!(

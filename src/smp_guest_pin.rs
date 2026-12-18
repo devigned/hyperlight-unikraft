@@ -3,12 +3,12 @@
 
 // The SMP guest ELFs a `smp-embedded-guest` build embeds:
 // - Linux and Windows x86-64: the stripped unified CPL0 elfloader
-//   (`2fb97875…`, 1,060,824 bytes).
+//   (`f41b929b…`, 1,060,824 bytes).
 // - macOS aarch64: the debug-stripped arm64 SMP elfloader (`1a687664…`, 1,229,464 bytes).
 // Shared by build.rs, which verifies the build input, and the library, which
 // names the Linux x86-64 KVM stopped-move profile.
 pub const SMP_CPL0_ELF_SHA256: &str =
-    "2fb978759ab8038215ecce3c1c20351c78a77de50c23e4f46c2cf9152fc85e3e";
+    "f41b929b7ac984af330543880c99f13e51ca029de1cd80afa5ae2421f22677e1";
 pub const SMP_CPL0_ELF_SIZE: usize = 1_060_824;
 
 pub const SMP_ARM64_ELF_SHA256: &str =
