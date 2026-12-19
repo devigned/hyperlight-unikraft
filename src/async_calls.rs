@@ -888,6 +888,7 @@ impl SmpReactor {
         net: Arc<crate::hostnet::Net>,
     ) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
+            .event_interval(8)
             .enable_all()
             .build()?;
         let runtime_handle = runtime.handle().clone();
