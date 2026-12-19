@@ -73,8 +73,8 @@ pub type SealedSmpInitrd = SealedWhpSmpInitrd;
 #[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
 pub type SealedSmpInitrd = SealedHvfSmpInitrd;
 pub use hyperlight_host::{
-    FrozenContinuation, HostFunctions, KvmSmpExitStats, StoppedMoveGuestProfile,
-    sandbox::snapshot::Snapshot,
+    FrozenContinuation, HostFunctions, KvmSmpExitStats, PAUSED_MACHINE_FORMAT_VERSION,
+    PausedBackendKind, StoppedMoveGuestProfile, sandbox::snapshot::Snapshot,
 };
 
 #[cfg(all(
@@ -219,6 +219,74 @@ fn kvm_stopped_move_supported() -> bool {
     #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
     {
         false
+    }
+}
+
+fn expected_paused_backend_kind() -> Result<PausedBackendKind> {
+    #[cfg(all(
+        feature = "smp",
+        feature = "mshv",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        Ok(if linux_mshv_active() {
+            PausedBackendKind::MshvX86_64
+        } else {
+            PausedBackendKind::KvmX86_64
+        })
+    }
+    #[cfg(all(
+        feature = "smp",
+        not(feature = "mshv"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        Ok(PausedBackendKind::KvmX86_64)
+    }
+    #[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
+    {
+        Ok(PausedBackendKind::HvfAarch64)
+    }
+    #[cfg(all(feature = "smp", target_os = "windows", target_arch = "x86_64"))]
+    {
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move is not supported on WHP",
+        }
+        .into())
+    }
+    #[cfg(not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+        )
+    )))]
+    {
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires a KVM, MSHV, or HVF SMP sandbox",
+        }
+        .into())
+    }
+}
+
+fn validate_paused_backend_kind(
+    paused: &PausedMachine,
+    expected: PausedBackendKind,
+    mismatch_reason: &'static str,
+) -> Result<()> {
+    match paused.backend_kind() {
+        Some(actual) if actual == expected => Ok(()),
+        Some(_) => Err(HyperlightError::InvalidPausedMachine {
+            reason: mismatch_reason,
+        }
+        .into()),
+        None => Err(HyperlightError::InvalidPausedMachine {
+            reason: "PausedMachine payload already taken",
+        }
+        .into()),
     }
 }
 
@@ -541,6 +609,30 @@ pub use smp_guest_pin::{
 /// `elfloader_hyperlight-x86_64` ([`SMP_CPL0_ELF_SHA256`], [`SMP_CPL0_ELF_SIZE`]).
 pub const SMP_CPL0_STOPPED_MOVE_PROFILE: StoppedMoveGuestProfile =
     StoppedMoveGuestProfile::from_elf_sha256(smp_guest_pin::SMP_CPL0_ELF_SHA256_BYTES);
+
+/// Stopped-machine move profile approving the pinned AArch64 SMP
+/// `elfloader_hyperlight-arm64` ([`SMP_ARM64_ELF_SHA256`], [`SMP_ARM64_ELF_SIZE`]).
+pub const SMP_ARM64_STOPPED_MOVE_PROFILE: StoppedMoveGuestProfile =
+    StoppedMoveGuestProfile::from_elf_sha256(smp_guest_pin::SMP_ARM64_ELF_SHA256_BYTES);
+
+#[cfg(any(
+    all(test, not(any(loom, hluk_loom))),
+    all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64"),
+        )
+    )
+))]
+const fn default_stopped_move_profile() -> StoppedMoveGuestProfile {
+    if cfg!(target_arch = "aarch64") {
+        SMP_ARM64_STOPPED_MOVE_PROFILE
+    } else {
+        SMP_CPL0_STOPPED_MOVE_PROFILE
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 static KERNEL: &[u8] = include_bytes!("../kernel/elfloader_hyperlight-arm64");
@@ -3353,7 +3445,28 @@ struct SmpBuildSpec<'a> {
 )]
 enum SmpBuildMode {
     FreshBoot,
-    RestorePaused(hyperlight_host::PausedMachine),
+    RestorePaused {
+        paused: hyperlight_host::PausedMachine,
+        kvm_only: bool,
+    },
+}
+
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+fn into_host_sealed_initrd(sealed: SealedSmpInitrd) -> hyperlight_host::SealedSmpInitrd {
+    #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
+    match sealed {
+        SealedSmpInitrd::Mshv(s) => hyperlight_host::SealedSmpInitrd::from(s),
+        SealedSmpInitrd::Kvm(s) => hyperlight_host::SealedSmpInitrd::from(s),
+    }
+    #[cfg(not(all(feature = "mshv", target_os = "linux", target_arch = "x86_64")))]
+    hyperlight_host::SealedSmpInitrd::from(sealed)
 }
 
 #[cfg(all(
@@ -3369,11 +3482,19 @@ fn build_or_restore_kvm_smp(
     mode: SmpBuildMode,
     prepare: impl FnOnce(&GuestConfig),
 ) -> Result<(Sandbox, GuestConfig)> {
-    if matches!(mode, SmpBuildMode::RestorePaused(_)) && !kvm_stopped_move_supported() {
-        return Err(HyperlightError::NotSupported {
-            reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+    match &mode {
+        SmpBuildMode::RestorePaused { kvm_only: true, .. } if !kvm_stopped_move_supported() => {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            }
+            .into());
         }
-        .into());
+        SmpBuildMode::RestorePaused {
+            kvm_only: false, ..
+        } => {
+            let _ = expected_paused_backend_kind()?;
+        }
+        _ => {}
     }
     let scratch_size = mb_to_bytes(spec.scratch_mb);
     if matches!(mode, SmpBuildMode::FreshBoot) {
@@ -3443,21 +3564,27 @@ fn build_or_restore_kvm_smp(
         .host_functions(functions)
         .stopped_move_profile(
             spec.stopped_move_profile
-                .unwrap_or(SMP_CPL0_STOPPED_MOVE_PROFILE),
+                .unwrap_or_else(default_stopped_move_profile),
         )
         .external_resources_quiesced_guard(config.quiescence_guard())
         .num_vcpus(spec.vcpus)?;
     let initrd_arg = sealed.map(|s| (initrd_base, s));
     let sandbox = match mode {
         #[cfg(all(not(feature = "mshv"), target_os = "linux", target_arch = "x86_64"))]
-        SmpBuildMode::RestorePaused(paused) => builder.restore_paused_kvm_smp_with_sealed_initrd(
+        SmpBuildMode::RestorePaused {
+            paused,
+            kvm_only: true,
+        } => builder.restore_paused_kvm_smp_with_sealed_initrd(
             paused,
             spec.timeout,
             initrd_arg,
             spec.cpl0_syscalls,
         )?,
         #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
-        SmpBuildMode::RestorePaused(paused) => {
+        SmpBuildMode::RestorePaused {
+            paused,
+            kvm_only: true,
+        } => {
             let kvm_initrd = match initrd_arg {
                 Some((_, SealedSmpInitrd::Mshv(_))) => {
                     return Err(HyperlightError::NotSupported {
@@ -3476,7 +3603,24 @@ fn build_or_restore_kvm_smp(
             )?
         }
         #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        SmpBuildMode::RestorePaused(_paused) => unreachable!("checked above"),
+        SmpBuildMode::RestorePaused { kvm_only: true, .. } => unreachable!("checked above"),
+        SmpBuildMode::RestorePaused {
+            paused,
+            kvm_only: false,
+        } => {
+            let host_initrd = initrd_arg.map(|(base, s)| (base, into_host_sealed_initrd(s)));
+            let host_cpl0 = if cfg!(target_arch = "aarch64") {
+                false
+            } else {
+                spec.cpl0_syscalls
+            };
+            builder.restore_paused_smp_with_sealed_initrd(
+                paused,
+                spec.timeout,
+                host_initrd,
+                host_cpl0,
+            )?
+        }
         SmpBuildMode::FreshBoot => {
             #[cfg(all(not(feature = "mshv"), target_os = "linux", target_arch = "x86_64"))]
             let built = builder.build_kvm_smp_with_sealed_initrd(
@@ -3555,10 +3699,13 @@ fn build_or_restore_kvm_smp(
 ) -> Result<(Sandbox, GuestConfig)> {
     match mode {
         SmpBuildMode::FreshBoot => Err(vcpus_error(spec.vcpus, "this build has no SMP backend")),
-        SmpBuildMode::RestorePaused(_paused) => Err(HyperlightError::NotSupported {
+        SmpBuildMode::RestorePaused { kvm_only: true, .. } => Err(HyperlightError::NotSupported {
             reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
         }
         .into()),
+        SmpBuildMode::RestorePaused {
+            kvm_only: false, ..
+        } => expected_paused_backend_kind().map(|_| unreachable!("non-SMP build")),
     }
 }
 
@@ -4465,11 +4612,24 @@ impl SandboxBuilder {
         Ok(app)
     }
 
+    /// Consume a linear 1-to-1 [`PausedMachine`] into a fresh SMP [`AppSandbox`]
+    /// (`HvfAarch64`, `KvmX86_64`, or `MshvX86_64`) without advancing
+    /// `snapshot_generation` or running guest `hl_resume()`.  Wires the
+    /// external-resource quiescence guard on the destination sandbox and
+    /// rejects cross-backend payloads before allocating destination VM state.
+    pub fn restore_paused_smp(self, paused: PausedMachine) -> Result<AppSandbox> {
+        self.restore_paused_smp_inner(paused, false)
+    }
+
     /// Consume a linear 1-to-1 [`PausedMachine`] into a fresh x86-64 KVM SMP
     /// [`AppSandbox`] without advancing `snapshot_generation` or running guest
     /// `hl_resume()`.  Wires the external-resource quiescence guard on the
     /// destination sandbox.
     pub fn restore_paused_kvm_smp(self, paused: PausedMachine) -> Result<AppSandbox> {
+        self.restore_paused_smp_inner(paused, true)
+    }
+
+    fn restore_paused_smp_inner(self, paused: PausedMachine, kvm_only: bool) -> Result<AppSandbox> {
         let Self {
             kernel,
             initrd,
@@ -4515,11 +4675,25 @@ impl SandboxBuilder {
                 "the embedded SMP guest takes no other kernel and needs the CPL0 syscall ABI",
             ));
         }
-        if !kvm_stopped_move_supported() {
-            return Err(HyperlightError::NotSupported {
-                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+        if kvm_only {
+            if !kvm_stopped_move_supported() {
+                return Err(HyperlightError::NotSupported {
+                    reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+                }
+                .into());
             }
-            .into());
+            validate_paused_backend_kind(
+                &paused,
+                PausedBackendKind::KvmX86_64,
+                "paused machine backend does not match destination KVM hypervisor",
+            )?;
+        } else {
+            let expected = expected_paused_backend_kind()?;
+            validate_paused_backend_kind(
+                &paused,
+                expected,
+                "paused machine backend does not match destination hypervisor",
+            )?;
         }
         validate_vcpus(
             vcpus,
@@ -4586,7 +4760,10 @@ impl SandboxBuilder {
                 guest_debug_port,
                 console: Console::new(output_limit, echo_output, console_terminal),
             },
-            SmpBuildMode::RestorePaused(inner),
+            SmpBuildMode::RestorePaused {
+                paused: inner,
+                kvm_only,
+            },
             |cfg| {
                 cfg.set_env_vars(&env_refs);
                 if let Some(rc) = &resolv_conf {
@@ -4922,11 +5099,13 @@ fn apply_resumed_paused_state(
     *async_poisoned = false;
 }
 
-/// Linear, single-use 1-to-1 stopped-machine token.
+/// Linear, single-use 1-to-1 stopped-machine token (`PausedMachine` format
+/// version 3).
 ///
-/// Transfers one stopped x86-64 KVM split-irqchip SMP machine and its host
-/// driver state to one fresh KVM VM without advancing `snapshot_generation`
-/// or running guest `hl_resume()`.  Intentionally omits [`Clone`] and [`Copy`].
+/// Transfers one stopped SMP machine (`KvmX86_64`, `MshvX86_64`, or
+/// `HvfAarch64`) and its host driver state to one fresh VM on the matching
+/// hypervisor backend without advancing `snapshot_generation` or running guest
+/// `hl_resume()`.  Intentionally omits [`Clone`] and [`Copy`].
 #[must_use = "dropping a PausedMachine discards the stopped VM incarnation"]
 #[derive(Debug)]
 pub struct PausedMachine {
@@ -4940,6 +5119,17 @@ impl PausedMachine {
     /// Versioned media type (`application/vnd.hyperlight.paused-machine.config.v1+json`).
     pub const fn media_type(&self) -> &'static str {
         self.inner.media_type()
+    }
+
+    /// Hypervisor/architecture backend carried in this stopped-machine cut.
+    pub fn backend_kind(&self) -> Option<PausedBackendKind> {
+        self.inner.backend_kind()
+    }
+
+    /// Return serialized `(config_json_bytes, rw_blob_bytes, scratch_blob_bytes)`
+    /// sizes for this stopped-machine payload.
+    pub fn serialized_byte_sizes(&self) -> Result<(usize, usize, usize)> {
+        Ok(self.inner.serialized_byte_sizes()?)
     }
 
     /// Number of vCPUs carried in this stopped-machine cut.
@@ -5786,6 +5976,108 @@ impl AppSandbox {
         Ok(self.sandbox.approve_stopped_move_profile(profile)?)
     }
 
+    /// Capture a linear, single-use 1-to-1 [`PausedMachine`] (`HvfAarch64`,
+    /// `KvmX86_64`, or `MshvX86_64`) and revoke this source VM instance without
+    /// advancing `snapshot_generation`.  Refuses deterministically before
+    /// mutating the source VM when any `HostFs` handle/op, `SocketTable`
+    /// socket/waiter, or pending async host call is active.
+    pub fn pause_smp(&mut self) -> Result<PausedMachine> {
+        let _ = expected_paused_backend_kind()?;
+        self.check_ready()?;
+        self.ensure_running()?;
+        let guest = *self.config.guest.lock().unwrap();
+        let async_negotiated = self.config.async_inbox.lock().unwrap().negotiated;
+        let inner = self.sandbox.pause_smp()?;
+        let state =
+            capture_paused_guest_state(&self.config, &mut self.pending, guest, async_negotiated);
+        self.async_calls.clear();
+        Ok(PausedMachine {
+            inner,
+            state,
+            vcpus: self.vcpus,
+            cpl0_syscalls: self.cpl0_syscalls,
+        })
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`] into this SMP sandbox
+    /// (`HvfAarch64`, `KvmX86_64`, or `MshvX86_64`), preserving its persistent
+    /// [`InterruptHandle`](hyperlight_host::hypervisor::InterruptHandle) and
+    /// `snapshot_generation`.  Rejects cross-backend mismatches before mutating
+    /// destination state, and recovers a cancelled SMP sandbox by clearing
+    /// dead-timeline `async_calls`, `async_inbox`, `HostFs`, and `SocketTable`
+    /// state before running the destination quiescence check.
+    pub fn resume_paused_smp(&mut self, paused: PausedMachine) -> Result<()> {
+        let expected = expected_paused_backend_kind()?;
+        if self.vcpus < 2 {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires an SMP sandbox",
+            }
+            .into());
+        }
+        validate_paused_backend_kind(
+            &paused,
+            expected,
+            "paused machine backend does not match destination hypervisor",
+        )?;
+        if self.vcpus != paused.vcpus {
+            return Err(vcpus_error(
+                self.vcpus,
+                format!(
+                    "paused machine carries {} vCPUs; this sandbox has {}",
+                    paused.vcpus, self.vcpus
+                ),
+            ));
+        }
+        if self.cpl0_syscalls != paused.cpl0_syscalls {
+            return Err(vcpus_error(
+                self.vcpus,
+                "paused machine CPL0 syscall mode differs from this sandbox",
+            ));
+        }
+        let dead_timeline = self.sandbox.status().is_unrecoverable()
+            || self.sandbox.status().is_poisoned()
+            || self.async_poisoned
+            || self
+                .config
+                .halt_failed
+                .load(std::sync::atomic::Ordering::Relaxed);
+        prepare_paused_resume(&self.async_calls, &self.config, dead_timeline);
+        let PausedMachine {
+            inner,
+            state,
+            vcpus: _,
+            cpl0_syscalls: _,
+        } = paused;
+        self.sandbox.resume_paused_smp(inner)?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
+        apply_resumed_paused_state(
+            &self.async_calls,
+            &self.config,
+            &mut self.exited,
+            &mut self.pending,
+            &mut self.async_poisoned,
+            state,
+        );
+        self.mark_clean()?;
+        self.check_async_support()?;
+        Ok(())
+    }
+
+    /// Atomically move this stopped SMP sandbox (`HvfAarch64`, `KvmX86_64`, or
+    /// `MshvX86_64`) to an independent VM under its persistent
+    /// [`InterruptHandle`](hyperlight_host::hypervisor::InterruptHandle)
+    /// without advancing `snapshot_generation`.  Refuses deterministically when
+    /// any `HostFs` handle/op, `SocketTable` socket/waiter, or pending async
+    /// host call is active.
+    pub fn move_smp(&mut self) -> Result<()> {
+        let _ = expected_paused_backend_kind()?;
+        self.check_ready()?;
+        self.ensure_running()?;
+        self.sandbox.move_smp()?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
+        Ok(())
+    }
+
     /// Capture a linear, single-use 1-to-1 [`PausedMachine`] and revoke this
     /// source VM instance without advancing `snapshot_generation`.  Linux
     /// x86-64 KVM SMP only; refuses deterministically when any `HostFs`
@@ -5827,6 +6119,11 @@ impl AppSandbox {
             }
             .into());
         }
+        validate_paused_backend_kind(
+            &paused,
+            PausedBackendKind::KvmX86_64,
+            "paused machine backend does not match destination KVM hypervisor",
+        )?;
         if self.vcpus != paused.vcpus {
             return Err(vcpus_error(
                 self.vcpus,
@@ -7432,22 +7729,39 @@ mod tests {
 
     #[test]
     fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
+        assert_eq!(PAUSED_MACHINE_FORMAT_VERSION, 3);
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "67bb310f56c2ed6087e493655e6f52383f81d5cff721da7cf7c8244e0f9cda29"
+            "a949bd75d6e12d20dd05d5eba88d96b1533fdc3cde22c4670aec04756e937d3f"
         );
-        assert_eq!(SMP_CPL0_ELF_SIZE, 1_109_976);
+        assert_eq!(SMP_CPL0_ELF_SIZE, 1_114_072);
         assert_eq!(
             SMP_ARM64_ELF_SHA256,
-            "29922b817a5b449fafc316c991cd581d2591e9d269d862b1f7ea60f9e9bfc76e"
+            "7c37786b7a361282fdb10910b41c5baf5909c58830b63ba4b26810d7a9b89fa8"
         );
-        assert_eq!(SMP_ARM64_ELF_SIZE, 1_272_824);
-        let hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
+        assert_eq!(SMP_ARM64_ELF_SIZE, 1_273_176);
+        let cpl0_hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
             .elf_sha256()
             .iter()
             .map(|b| format!("{b:02x}"))
             .collect();
-        assert_eq!(hex, SMP_CPL0_ELF_SHA256);
+        assert_eq!(cpl0_hex, SMP_CPL0_ELF_SHA256);
+        let arm64_hex: String = SMP_ARM64_STOPPED_MOVE_PROFILE
+            .elf_sha256()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(arm64_hex, SMP_ARM64_ELF_SHA256);
+        let default_hex: String = default_stopped_move_profile()
+            .elf_sha256()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(default_hex, SMP_ARM64_ELF_SHA256);
+        } else {
+            assert_eq!(default_hex, SMP_CPL0_ELF_SHA256);
+        }
 
         let before = KvmSmpExitStats {
             host_calls: 2,

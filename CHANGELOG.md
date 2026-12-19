@@ -19,14 +19,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   windows up to 268,435,456 bytes (256 MiB), concurrent AP `fs_*` and `net_*`
   host calls, and explicit 1-to-N snapshot refusal (`Error::Vcpus`; see
   [`docs/smp.md`](docs/smp.md)).
-- Linear 1-to-1 stopped-machine live move (`PausedMachine`,
-  `AppSandbox::pause_kvm_smp`, `AppSandbox::resume_paused_kvm_smp`,
-  `AppSandbox::move_kvm_smp`, `SandboxBuilder::restore_paused_kvm_smp`, and
-  `AppSandbox::is_external_resources_quiesced`) for Linux x86-64 KVM
-  split-irqchip SMP sandboxes (`enable_apicv=N`), gated by external-resource
-  quiescence across `HostFs`, `SocketTable`, and pending async host calls, and
-  supporting in-place recovery of sandboxes cancelled by
-  `InterruptHandle::kill()` (non-KVM SMP backends return
+- Linear 1-to-1 stopped-machine live move (`PausedMachine` format version 3,
+  `PausedBackendKind`, `AppSandbox::{pause_smp, resume_paused_smp, move_smp}`,
+  `SandboxBuilder::restore_paused_smp`, KVM-only `*_kvm_smp` wrappers, and
+  `AppSandbox::is_external_resources_quiesced`) across Linux x86-64 KVM
+  (`enable_apicv=N`), Linux x86-64 `/dev/mshv` (`--features mshv`), and macOS
+  Apple Silicon HVF SMP sandboxes, gated by external-resource quiescence across
+  `HostFs`, `SocketTable`, and pending async host calls, rejecting cross-backend
+  tokens before mutating destination state, and supporting in-place recovery of
+  sandboxes cancelled by `InterruptHandle::kill()` (Windows WHP returns
   `HyperlightError::NotSupported`).
 - `StdinCanceller` (`AppSandbox::stdin_canceller`), ending in-progress Unix
   `ReadStdin` waits in 50 ms poll slices (and on `AppSandbox` drop) so host
@@ -57,9 +58,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `mprotect(PROT_WRITE)` or `MADV_DONTNEED`), route SMP `hostsock` sends and
   connects synchronously over per-vCPU `G2H` lanes without pinning vCPU 0
   callers (with initial datagram `POLLOUT` and optimistic non-blocking
-  `recvfrom`), elide cross-CPU TLB shootdowns for single-CPU private VMA
-  owners, and spin briefly (`4 us`) before `ParkVcpu` while peer vCPUs are
-  active.
+  `recvfrom`), coalesce cross-CPU TLB shootdowns on process teardown, and spin
+  briefly (`4 us`) before `ParkVcpu` while peer vCPUs are active.
 - Multi-vCPU guest scaling and large-page Stage-1 support: Unikraft now maps
   aligned read-only `ramfs` slices with `2 MiB` Stage-1 leaves and
   break-before-make splits on sub-page `mprotect`/`munmap`/`MADV_DONTNEED`,
@@ -81,18 +81,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   reuses sole tables across `execve` on clean APs, serializes pipes with a
   spinlock and edge-gated `POLLOUT`, and fences signal delivery against blocking
   polls and sleeps.
-- Per-socket `68 KiB` `HostSockRing` TCP stream rings, opportunistic `2 MiB`
-  anonymous THP, and paravirtualized spin/steal-time hints (`SNAPSHOT_CONTRACT`
-  bumped to 18; `PausedMachine` format version bumped to 2): connected non-DNS
-  TCP stream sockets lazily bind a `17`-page user-scratch ring
-  (`net_stream_ring_bind`, `net_stream_ring_unbind`, `net_stream_kick` backed by
-  `UserScratchHandle` and `with_stopped_user_scratch`) pumped concurrently by
-  `"hl-smp-reactor"` (`0xf4` PV IRQ wakeups, `host_rx_parked` full-window
-  backpressure, and synchronous unbind/close detach) and between steps on 1-vCPU;
-  Unikraft faults opportunistic `2 MiB` frames on `MADV_HUGEPAGE`, `MAP_SHARED`,
-  and `>= 4 MiB` anonymous VMAs and yields contended spinlocks via KVM
-  `MSR_KVM_STEAL_TIME` + `KVM_HC_SCHED_YIELD` and MSHV
-  `HvCallNotifyLongSpinWait`.
+- Per-socket `68 KiB` `HostSockRing` TCP stream rings with zero-exit ping-pong
+  hot-polling, opportunistic `2 MiB` anonymous THP, and paravirtualized
+  spin/steal-time hints (`SNAPSHOT_CONTRACT` bumped to 19; `PausedMachine`
+  format version bumped to 3): connected non-DNS TCP stream sockets lazily bind
+  a `17`-page user-scratch ring (`net_stream_ring_bind`,
+  `net_stream_ring_unbind`, `net_stream_kick` backed by `UserScratchHandle` and
+  `with_stopped_user_scratch`) pumped immediately on `net_stream_kick` and
+  concurrently by `"hl-smp-reactor"` (`100 us` `OFF_HOST_TX_ACTIVE` hot-poll
+  window with bounded shared-memory peeks and `SeqCst` Dekker cool-down, `15 us`
+  guest `epoll_wait` ring spin, `0xf4` PV IRQ wakeups, `host_rx_parked`
+  full-window backpressure, and synchronous unbind/close detach) and between
+  steps on 1-vCPU; Unikraft faults opportunistic `2 MiB` frames on
+  `MADV_HUGEPAGE`, `MAP_SHARED`, and `>= 4 MiB` anonymous VMAs and yields
+  contended spinlocks via KVM `MSR_KVM_STEAL_TIME` + `KVM_HC_SCHED_YIELD` and
+  MSHV `HvCallNotifyLongSpinWait` (`4,096`-spin threshold).
 
 ## [v0.22.0]
 

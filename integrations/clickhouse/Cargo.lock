@@ -624,7 +624,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-common"
 version = "0.20.0"
-source = "git+https://github.com/devigned/hyperlight.git?rev=96eced2d47ebf8904e1bcb3121536b0b4efb8407#96eced2d47ebf8904e1bcb3121536b0b4efb8407"
+source = "git+https://github.com/devigned/hyperlight.git?rev=87f10b19514e6131e6b73c07e2ba8ca88f106adf#87f10b19514e6131e6b73c07e2ba8ca88f106adf"
 dependencies = [
  "anyhow",
  "bitflags 2.13.2",
@@ -644,7 +644,7 @@ dependencies = [
 [[package]]
 name = "hyperlight-host"
 version = "0.20.0"
-source = "git+https://github.com/devigned/hyperlight.git?rev=96eced2d47ebf8904e1bcb3121536b0b4efb8407#96eced2d47ebf8904e1bcb3121536b0b4efb8407"
+source = "git+https://github.com/devigned/hyperlight.git?rev=87f10b19514e6131e6b73c07e2ba8ca88f106adf#87f10b19514e6131e6b73c07e2ba8ca88f106adf"
 dependencies = [
  "anyhow",
  "bindgen",

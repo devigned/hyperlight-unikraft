@@ -878,6 +878,15 @@ fn lock(socket: &sync_prim::Mutex<Socket>) -> sync_prim::MutexGuard<'_, Socket> 
     socket.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[cfg(not(loom))]
+fn try_lock_socket(socket: &sync_prim::Mutex<Socket>) -> Option<sync_prim::MutexGuard<'_, Socket>> {
+    match socket.try_lock() {
+        Ok(guard) => Some(guard),
+        Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+        Err(std::sync::TryLockError::WouldBlock) => None,
+    }
+}
+
 impl SocketTable {
     fn new() -> Self {
         Self {
@@ -1217,13 +1226,14 @@ const RING_PAGE_ALIGN_MASK: u64 = 0xfff;
 const RING_MAGIC: u32 = 0x4853_5247; // "HSRG"
 const RING_VERSION: u32 = 1;
 const RING_RX_CAP: u32 = 32_768;
+const RING_RX_LOW_WATER: usize = (RING_RX_CAP as usize) / 2;
 const RING_TX_CAP: u32 = 32_768;
 const RING_BUF_MASK: usize = 0x7fff;
 const RING_PUMP_BUDGET: usize = 64 * 1024;
 const RING_STAGE_BYTES: usize = 8 * 1024;
 const HOT_RING_WINDOW: Duration = Duration::from_micros(100);
 #[cfg(not(loom))]
-const HOT_RING_SPIN_BATCH: usize = 24;
+const HOT_RING_SPIN_BATCH: usize = 16;
 
 // Canonical Page 0 (`0x0000..0x1000`) `struct hostsock_ring_hdr` offsets:
 const OFF_MAGIC: usize = 0x000;
@@ -1423,6 +1433,7 @@ struct StreamRing {
     pending_tx_shutdown: bool,
     tx_active_flag: bool,
     rx_parked_flag: bool,
+    rx_low_water_pending: bool,
     /// Monotonic deadline until which `hl-smp-reactor` keeps `OFF_HOST_TX_ACTIVE = 1`
     /// across empty `tx_buf` intervals during an active SMP step (`100 µs` after
     /// `stream_kick` or RX/TX byte progress).  Always `None` outside `ActiveStep`.
@@ -1577,6 +1588,7 @@ impl StreamRing {
             pending_tx_shutdown: false,
             tx_active_flag: false,
             rx_parked_flag: false,
+            rx_low_water_pending: false,
             hot_until: None,
             tx_head_unsynced: false,
             pending_tx_err: None,
@@ -1681,6 +1693,7 @@ impl StreamRing {
         self.tx_err_sent = true;
         self.tx_active_flag = false;
         self.rx_parked_flag = false;
+        self.rx_low_water_pending = false;
         self.hot_until = None;
         self.pending_tx_shutdown = false;
         self.tx_head_unsynced = false;
@@ -1906,11 +1919,14 @@ impl StreamRing {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn prep_rx_step(
         &mut self,
         mem: &dyn RingScratchView,
         max_stage: usize,
         keep_tx_active: bool,
+        hot_active: bool,
+        now: std::time::Instant,
         rx_budget: &mut usize,
         outcome: &mut RingPumpOutcome,
     ) -> Res<RxPrepStep> {
@@ -1932,12 +1948,14 @@ impl StreamRing {
                 mem.store_u32(OFF_HOST_RX_PARKED, 0, Ordering::SeqCst)?;
                 self.rx_parked_flag = false;
             }
+            self.rx_low_water_pending = false;
             return Ok(RxPrepStep::DrainedStashed);
         }
 
         if self.pending_rx.is_empty() {
             if let Some(err) = self.pending_rx_err.take() {
                 self.rx_err_sent = true;
+                self.rx_low_water_pending = false;
                 mem.store_i32(OFF_RX_ERR, err, Ordering::SeqCst)?;
                 self.rx_wake_unsynced = true;
                 outcome.progressed = true;
@@ -1946,6 +1964,7 @@ impl StreamRing {
             if self.pending_rx_eof {
                 self.pending_rx_eof = false;
                 self.rx_eof_sent = true;
+                self.rx_low_water_pending = false;
                 mem.store_u32(OFF_RX_EOF, 1, Ordering::SeqCst)?;
                 self.rx_wake_unsynced = true;
                 outcome.progressed = true;
@@ -1954,11 +1973,13 @@ impl StreamRing {
         }
 
         if self.rx_eof_sent || self.rx_err_sent {
+            self.rx_low_water_pending = false;
             return Ok(RxPrepStep::ParkedFull);
         }
 
         let mut unparked_rx = false;
         if free == 0 {
+            self.rx_low_water_pending = false;
             // Dekker full-RX park: set `host_rx_parked = 1 (SeqCst)`, fence,
             // and re-read `rx_head (SeqCst)` before pausing OS reads.
             mem.store_u32(OFF_HOST_RX_PARKED, 1, Ordering::SeqCst)?;
@@ -1975,12 +1996,41 @@ impl StreamRing {
             }
             mem.store_u32(OFF_HOST_RX_PARKED, 0, Ordering::SeqCst)?;
             self.rx_parked_flag = false;
-            unparked_rx = true;
             free = (RING_RX_CAP - used2) as usize;
-        } else if self.rx_parked_flag {
-            mem.store_u32(OFF_HOST_RX_PARKED, 0, Ordering::SeqCst)?;
-            self.rx_parked_flag = false;
+            if keep_tx_active
+                && self.can_be_hot()
+                && (hot_active || self.is_hot_at(now))
+                && free < RING_RX_LOW_WATER
+                && mem.load_u32(OFF_GUEST_RX_NEED_WAKE, Ordering::Acquire)? == 0
+            {
+                self.rx_low_water_pending = true;
+                self.arm_hot(now);
+                return Ok(RxPrepStep::ParkedFull);
+            }
             unparked_rx = true;
+        } else {
+            if self.rx_parked_flag {
+                mem.store_u32(OFF_HOST_RX_PARKED, 0, Ordering::SeqCst)?;
+                self.rx_parked_flag = false;
+                if keep_tx_active && self.can_be_hot() {
+                    self.rx_low_water_pending = true;
+                    self.arm_hot(now);
+                } else {
+                    unparked_rx = true;
+                }
+            }
+            if self.rx_low_water_pending {
+                if keep_tx_active
+                    && self.can_be_hot()
+                    && (hot_active || self.is_hot_at(now))
+                    && free < RING_RX_LOW_WATER
+                    && mem.load_u32(OFF_GUEST_RX_NEED_WAKE, Ordering::Acquire)? == 0
+                {
+                    return Ok(RxPrepStep::ParkedFull);
+                }
+                self.rx_low_water_pending = false;
+                unparked_rx = true;
+            }
         }
         if !self.pending_rx.is_empty() {
             return Ok(RxPrepStep::DrainedStashed);
@@ -1997,6 +2047,7 @@ impl StreamRing {
         mem: &dyn RingScratchView,
         keep_tx_active: bool,
         arm_hot_on_finish: bool,
+        tx_stopped_early: bool,
         active_step: bool,
         post_step_recheck: bool,
         now: std::time::Instant,
@@ -2006,6 +2057,7 @@ impl StreamRing {
         if self.pending_rx.is_empty() {
             if let Some(err) = self.pending_rx_err.take() {
                 self.rx_err_sent = true;
+                self.rx_low_water_pending = false;
                 self.hot_until = None;
                 mem.store_i32(OFF_RX_ERR, err, Ordering::SeqCst)?;
                 self.rx_wake_unsynced = true;
@@ -2014,6 +2066,7 @@ impl StreamRing {
             if self.pending_rx_eof {
                 self.pending_rx_eof = false;
                 self.rx_eof_sent = true;
+                self.rx_low_water_pending = false;
                 self.hot_until = None;
                 mem.store_u32(OFF_RX_EOF, 1, Ordering::SeqCst)?;
                 self.rx_wake_unsynced = true;
@@ -2056,16 +2109,24 @@ impl StreamRing {
             self.hot_until = None;
         }
         let mut repump_tx = false;
-        if keep_tx_active && self.is_hot_at(now) {
+        let has_pending_tx =
+            tx_tail != self.host_tx_head || (tx_shut != 0 && !self.tx_shutdown_done);
+        if has_pending_tx && !tx_stopped_early && !self.tx_err_sent && !self.poisoned {
+            // Guest enqueued new TX bytes or `tx_shutdown` after `fetch_tx_step`
+            // observed an empty ring (for example during RX fill right as
+            // `hot_until` expired): loop back immediately so `socket_ring_io_write`
+            // either drains the bytes or registers Tokio `WRITABLE`.
+            if keep_tx_active && !self.tx_active_flag {
+                mem.store_u32(OFF_HOST_TX_ACTIVE, 1, Ordering::SeqCst)?;
+                self.tx_active_flag = true;
+            }
+            repump_tx = true;
+        } else if keep_tx_active && self.is_hot_at(now) {
             if !self.tx_active_flag {
                 mem.store_u32(OFF_HOST_TX_ACTIVE, 1, Ordering::SeqCst)?;
                 self.tx_active_flag = true;
             }
-        } else if self.tx_active_flag
-            && self.hot_until.is_none()
-            && tx_tail == self.host_tx_head
-            && (tx_shut == 0 || self.tx_shutdown_done)
-        {
+        } else if self.tx_active_flag && self.hot_until.is_none() && !has_pending_tx {
             mem.store_u32(OFF_HOST_TX_ACTIVE, 0, Ordering::SeqCst)?;
             sync_prim::fence(Ordering::SeqCst);
             tx_tail = mem.load_u32(OFF_TX_TAIL, Ordering::SeqCst)?;
@@ -2446,7 +2507,6 @@ fn pump_socket_ring_with_access(
     loop {
         // ── 1. TX drain (`tx_buf` -> `stage` under `WindowMutex`; OS write outside) ──
         let mut attempted_write_err = false;
-        #[cfg(not(loom))]
         let mut tx_would_block = false;
         loop {
             if s.stream_ring
@@ -2525,13 +2585,14 @@ fn pump_socket_ring_with_access(
                                 outcome.progressed = true;
                             }
                             Ok(None) => {
+                                tx_would_block = true;
                                 #[cfg(not(loom))]
+                                if cx.is_some()
+                                    && !ring.rx_parked_flag
+                                    && !ring.rx_low_water_pending
                                 {
-                                    tx_would_block = true;
-                                    if cx.is_some() && !ring.rx_parked_flag {
-                                        ring.hot_until = None;
-                                        hot_active = false;
-                                    }
+                                    ring.hot_until = None;
+                                    hot_active = false;
                                 }
                                 if ring
                                     .hot_until
@@ -2585,6 +2646,7 @@ fn pump_socket_ring_with_access(
                         || (!r.rx_eof_sent && !r.rx_err_sent))
             })
         {
+            let rx_now = std::time::Instant::now();
             let mut prep = RxPrepStep::ParkedFull;
             let accessed = scratch_access(ring_off, ring_len, &mut |mem| {
                 let ring = s.stream_ring.as_mut().unwrap();
@@ -2592,6 +2654,8 @@ fn pump_socket_ring_with_access(
                     mem,
                     stage.len(),
                     keep_tx_active,
+                    hot_active,
+                    rx_now,
                     &mut rx_budget,
                     &mut outcome,
                 )?;
@@ -2626,6 +2690,7 @@ fn pump_socket_ring_with_access(
                         Ok(Some(0)) => {
                             let ring = s.stream_ring.as_mut().unwrap();
                             ring.pending_rx_eof = true;
+                            ring.rx_low_water_pending = false;
                             ring.hot_until = None;
                             ring.cached_flags |= CACHED_RX_READY | CACHED_RX_EOF;
                             outcome.progressed = true;
@@ -2644,6 +2709,7 @@ fn pump_socket_ring_with_access(
                         Err(err) => {
                             let ring = s.stream_ring.as_mut().unwrap();
                             ring.rx_err_sent = true;
+                            ring.rx_low_water_pending = false;
                             ring.hot_until = None;
                             ring.pending_rx_err = Some(err);
                             ring.latched_so_error = err;
@@ -2708,11 +2774,16 @@ fn pump_socket_ring_with_access(
             hot_active = true;
         }
         #[cfg(not(loom))]
-        let clear_hot_for_wb = tx_would_block && cx.is_some();
+        let clear_hot_for_wb = tx_would_block
+            && cx.is_some()
+            && s.stream_ring
+                .as_ref()
+                .is_none_or(|r| !r.rx_parked_flag && !r.rx_low_water_pending);
         #[cfg(loom)]
         let clear_hot_for_wb = false;
         let arm_hot_on_finish = hot_active && !clear_hot_for_wb;
 
+        let tx_stopped_early = tx_would_block || outcome.more_work || attempted_write_err;
         let now = std::time::Instant::now();
         let mut repump_tx = false;
         let accessed = scratch_access(ring_off, ring_len, &mut |mem| {
@@ -2720,6 +2791,7 @@ fn pump_socket_ring_with_access(
                 mem,
                 keep_tx_active,
                 arm_hot_on_finish,
+                tx_stopped_early,
                 active_step,
                 post_step_recheck,
                 now,
@@ -2730,8 +2802,15 @@ fn pump_socket_ring_with_access(
         if !accessed {
             return Ok((false, outcome));
         }
-        if repump_tx {
-            run_rx = false;
+        let low_water_expired = s
+            .stream_ring
+            .as_ref()
+            .is_some_and(|r| r.rx_low_water_pending && r.hot_until.is_none());
+        if repump_tx || low_water_expired {
+            run_rx = low_water_expired;
+            if low_water_expired {
+                hot_active = false;
+            }
             continue;
         }
         break;
@@ -3040,7 +3119,11 @@ impl Net {
             if s.revoked() || s.stream_ring.is_none() {
                 continue;
             }
-            let _ = self.pump_socket_locked(&mut s, None, None, false, 0);
+            let pump_rx = s
+                .stream_ring
+                .as_ref()
+                .is_some_and(|r| r.rx_low_water_pending);
+            let _ = self.pump_socket_locked(&mut s, None, None, pump_rx, 0);
         }
     }
 
@@ -3121,6 +3204,18 @@ impl Net {
     /// Returns `Some(epoch)` when an unacknowledged ring wakeup needs delivery.
     #[cfg(not(loom))]
     pub(crate) fn poll_stream_rings(&self, cx: &mut Context<'_>) -> std::io::Result<Option<u64>> {
+        let (ep, hot_yield) = self.poll_stream_rings_inner(cx, true)?;
+        if ep.is_none() && hot_yield {
+            cx.waker().wake_by_ref();
+        }
+        Ok(ep)
+    }
+
+    #[cfg(not(loom))]
+    pub(crate) fn poll_stream_rings_for_reactor(
+        &self,
+        cx: &mut Context<'_>,
+    ) -> std::io::Result<(Option<u64>, bool)> {
         self.poll_stream_rings_inner(cx, true)
     }
 
@@ -3129,13 +3224,13 @@ impl Net {
         &self,
         cx: &mut Context<'_>,
         is_reactor_root: bool,
-    ) -> std::io::Result<Option<u64>> {
+    ) -> std::io::Result<(Option<u64>, bool)> {
         if is_reactor_root {
             self.ring_waker.register(cx.waker());
         }
         let fds = self.snapshot_bound_ring_fds();
         if fds.is_empty() {
-            return Ok(self.pending_ring_irq_epoch());
+            return Ok((self.pending_ring_irq_epoch(), false));
         }
         let runtime = tokio::runtime::Handle::try_current()
             .map_err(std::io::Error::other)?
@@ -3143,12 +3238,34 @@ impl Net {
         let active_step = is_reactor_root && self.reactor_step_active.load(Ordering::Acquire);
         let mut any_hot_armed = false;
         let mut any_hot_spin = false;
+        let mut any_awaiting_rx = false;
+        struct HotPeekCandidate {
+            sock: sync_prim::Arc<sync_prim::Mutex<Socket>>,
+            ring_off: usize,
+            ring_len: usize,
+            host_tx_head: u32,
+            tx_shut_done: bool,
+            rx_parked: bool,
+            rx_low_water: bool,
+            host_rx_tail: u32,
+            hot_until: std::time::Instant,
+        }
+        let mut hot_candidates: Vec<HotPeekCandidate> = Vec::new();
 
         for &fd in &fds {
             let Ok(sock) = self.table.get(fd) else {
                 continue;
             };
-            let mut s = lock(&sock);
+            let mut s = if active_step {
+                let Some(guard) = try_lock_socket(&sock) else {
+                    any_hot_armed = true;
+                    any_hot_spin = true;
+                    continue;
+                };
+                guard
+            } else {
+                lock(&sock)
+            };
             if s.revoked() || s.stream_ring.is_none() {
                 continue;
             }
@@ -3163,13 +3280,35 @@ impl Net {
                 0,
             ) {
                 Ok(Some(_)) => {
-                    if active_step
-                        && let Some(ring) = s.stream_ring.as_ref()
-                        && ring.hot_until.is_some()
-                    {
-                        any_hot_armed = true;
-                        if ring.cached_flags & CACHED_TX_PENDING == 0 || ring.rx_parked_flag {
+                    if active_step && let Some(ring) = s.stream_ring.as_ref() {
+                        debug_assert!(!ring.rx_low_water_pending || ring.hot_until.is_some());
+                        if ring.hot_until.is_some() || ring.rx_low_water_pending {
+                            any_hot_armed = true;
+                        }
+                        if let Some(hot_until) = ring.hot_until
+                            && (ring.cached_flags & CACHED_TX_PENDING == 0
+                                || ring.rx_parked_flag
+                                || ring.rx_low_water_pending)
+                        {
                             any_hot_spin = true;
+                            if ring.cached_flags & CACHED_GUEST_RX_WAKE != 0
+                                && ring.cached_flags & CACHED_RX_READY == 0
+                                && !ring.rx_parked_flag
+                                && !ring.rx_low_water_pending
+                            {
+                                any_awaiting_rx = true;
+                            }
+                            hot_candidates.push(HotPeekCandidate {
+                                sock: sync_prim::Arc::clone(&sock),
+                                ring_off: ring.offset,
+                                ring_len: ring.len,
+                                host_tx_head: ring.host_tx_head,
+                                tx_shut_done: ring.tx_shutdown_done,
+                                rx_parked: ring.rx_parked_flag,
+                                rx_low_water: ring.rx_low_water_pending,
+                                host_rx_tail: ring.host_rx_tail,
+                                hot_until,
+                            });
                         }
                     }
                 }
@@ -3205,14 +3344,20 @@ impl Net {
         }
 
         if let Some(ep) = self.pending_ring_irq_epoch() {
-            return Ok(Some(ep));
+            return Ok((Some(ep), false));
         }
 
         if active_step
             && any_hot_spin
+            && !hot_candidates.is_empty()
             && let Some(scratch) = self.user_scratch()
         {
-            for _ in 0..HOT_RING_SPIN_BATCH {
+            let spin_iters = if any_awaiting_rx {
+                4
+            } else {
+                HOT_RING_SPIN_BATCH
+            };
+            for _ in 0..spin_iters {
                 std::hint::spin_loop();
                 if !self.reactor_step_active.load(Ordering::Acquire) {
                     break;
@@ -3220,63 +3365,48 @@ impl Net {
                 let mut hit = false;
                 let mut still_spin = false;
                 let now = std::time::Instant::now();
-                for &fd in &fds {
-                    let Ok(sock) = self.table.get(fd) else {
-                        continue;
-                    };
-                    let mut s = lock(&sock);
-                    if s.revoked() {
-                        continue;
-                    }
-                    let Some((
-                        ring_off,
-                        ring_len,
-                        host_tx_head,
-                        tx_shut_done,
-                        rx_parked,
-                        host_rx_tail,
-                        can_spin,
-                    )) = s.stream_ring.as_ref().map(|r| {
-                        (
-                            r.offset,
-                            r.len,
-                            r.host_tx_head,
-                            r.tx_shutdown_done,
-                            r.rx_parked_flag,
-                            r.host_rx_tail,
-                            r.is_hot_at(now)
-                                && (r.cached_flags & CACHED_TX_PENDING == 0 || r.rx_parked_flag),
-                        )
-                    })
-                    else {
-                        continue;
-                    };
-                    if !can_spin {
+                for cand in &hot_candidates {
+                    if now >= cand.hot_until {
                         continue;
                     }
                     still_spin = true;
                     let mut needs_pump = false;
-                    let accessed = match scratch.with_user_scratch(ring_off, ring_len, &mut |mem| {
-                        let tx_tail = mem.load_u32(OFF_TX_TAIL, Ordering::Acquire)?;
-                        let tx_shut = mem.load_u32(OFF_TX_SHUTDOWN, Ordering::Acquire)?;
-                        let rx_unpark = if rx_parked {
-                            let rx_head = mem.load_u32(OFF_RX_HEAD, Ordering::Acquire)?;
-                            host_rx_tail.wrapping_sub(rx_head) != RING_RX_CAP
-                        } else {
-                            false
+                    let accessed =
+                        match scratch.with_user_scratch(cand.ring_off, cand.ring_len, &mut |mem| {
+                            let tx_tail = mem.load_u32(OFF_TX_TAIL, Ordering::Acquire)?;
+                            let tx_shut = mem.load_u32(OFF_TX_SHUTDOWN, Ordering::Acquire)?;
+                            let rx_unpark = if cand.rx_parked {
+                                let rx_head = mem.load_u32(OFF_RX_HEAD, Ordering::Acquire)?;
+                                cand.host_rx_tail.wrapping_sub(rx_head) != RING_RX_CAP
+                            } else if cand.rx_low_water {
+                                let rx_head = mem.load_u32(OFF_RX_HEAD, Ordering::Acquire)?;
+                                let used = cand.host_rx_tail.wrapping_sub(rx_head);
+                                used > RING_RX_CAP
+                                    || (RING_RX_CAP - used) as usize >= RING_RX_LOW_WATER
+                                    || mem.load_u32(OFF_GUEST_RX_NEED_WAKE, Ordering::Acquire)? != 0
+                            } else {
+                                false
+                            };
+                            needs_pump = tx_tail != cand.host_tx_head
+                                || (tx_shut != 0 && !cand.tx_shut_done)
+                                || rx_unpark;
+                            Ok(())
+                        }) {
+                            Ok(a) => a,
+                            Err(e) => return Err(std::io::Error::from_raw_os_error(e)),
                         };
-                        needs_pump =
-                            tx_tail != host_tx_head || (tx_shut != 0 && !tx_shut_done) || rx_unpark;
-                        Ok(())
-                    }) {
-                        Ok(a) => a,
-                        Err(e) => return Err(std::io::Error::from_raw_os_error(e)),
-                    };
                     if !accessed {
                         still_spin = false;
                         break;
                     }
                     if needs_pump {
+                        let Some(mut s) = try_lock_socket(&cand.sock) else {
+                            any_hot_armed = true;
+                            continue;
+                        };
+                        if s.revoked() || s.stream_ring.is_none() {
+                            continue;
+                        }
                         hit = true;
                         match self.pump_socket_locked_with_mode(
                             &mut s,
@@ -3289,10 +3419,9 @@ impl Net {
                             0,
                         ) {
                             Ok(Some(_)) => {
-                                if s.stream_ring
-                                    .as_ref()
-                                    .is_some_and(|r| r.hot_until.is_some())
-                                {
+                                if s.stream_ring.as_ref().is_some_and(|r| {
+                                    r.hot_until.is_some() || r.rx_low_water_pending
+                                }) {
                                     any_hot_armed = true;
                                 }
                             }
@@ -3311,12 +3440,11 @@ impl Net {
         }
 
         if let Some(ep) = self.pending_ring_irq_epoch() {
-            return Ok(Some(ep));
+            return Ok((Some(ep), false));
         }
-        if active_step && any_hot_armed && self.reactor_step_active.load(Ordering::Acquire) {
-            cx.waker().wake_by_ref();
-        }
-        Ok(None)
+        let hot_yield =
+            active_step && any_hot_armed && self.reactor_step_active.load(Ordering::Acquire);
+        Ok((None, hot_yield))
     }
 
     fn detach_socket_ring_locked(&self, s: &mut Socket, flush_tx: bool) {
@@ -3585,6 +3713,12 @@ impl Net {
             s.stream_ring = Some(ring);
         }
 
+        #[cfg(not(loom))]
+        if let Some(handle) = self.reactor_runtime.get() {
+            let _enter = handle.enter();
+            let _ = s.register(handle.id());
+        }
+
         let _ = self.pump_socket_locked(
             &mut s,
             #[cfg(not(loom))]
@@ -3643,7 +3777,16 @@ impl Net {
         // also arm the `100 µs` hot-poll window and retain `OFF_HOST_TX_ACTIVE = 1`
         // so subsequent ping-pong request/response turns complete without VM exits.
         let active_step = self.reactor_step_active.load(Ordering::Acquire);
-        if !active_step && let Some(ring) = s.stream_ring.as_mut() {
+        if active_step {
+            // Wake `hl-smp-reactor` before `net::send` so OS `kevent`/`epoll`
+            // thread wakeup overlaps with the synchronous TX pump; by the time
+            // `stream_kick` returns to the guest, the reactor is already awake
+            // in its `100 µs` hot-poll loop.
+            if let Some(ring) = s.stream_ring.as_mut() {
+                ring.arm_hot(std::time::Instant::now());
+            }
+            self.ring_waker.wake();
+        } else if let Some(ring) = s.stream_ring.as_mut() {
             ring.hot_until = None;
         }
         let _ = self.pump_socket_locked_with_mode(
@@ -10027,18 +10170,21 @@ mod tests {
                     std::thread::sleep(Duration::from_micros(50));
                 }
 
-                // Re-heat via 1 `stream_kick`, then send a second message with 0 kicks:
+                // Re-heat via 1 `stream_kick` (synchronously draining `KICK-1`
+                // so `queued == 0` while `OFF_HOST_TX_ACTIVE == 1` is retained),
+                // then immediately enqueue `NOKICK-2` with 0 kicks before any
+                // blocking `read_exact` sleep can outlast the `100 µs` window:
                 scratch.guest_write_tx(0, b"KICK-1");
                 net.stream_kick(fd_pp).unwrap();
+                assert_eq!(
+                    scratch.read_u32(OFF_TX_HEAD, Ordering::Acquire),
+                    scratch.read_u32(OFF_TX_TAIL, Ordering::Acquire)
+                );
                 assert_eq!(scratch.read_u32(OFF_HOST_TX_ACTIVE, Ordering::Acquire), 1);
-                let mut k1 = [0u8; 6];
-                peer_pp.read_exact(&mut k1).unwrap();
-                assert_eq!(&k1, b"KICK-1");
-
                 scratch.guest_write_tx(0, b"NOKICK-2");
-                let mut k2 = [0u8; 8];
-                peer_pp.read_exact(&mut k2).unwrap();
-                assert_eq!(&k2, b"NOKICK-2");
+                let mut both = [0u8; 14];
+                peer_pp.read_exact(&mut both).unwrap();
+                assert_eq!(&both, b"KICK-1NOKICK-2");
             }
 
             // (b) `ActiveStep` exit while `now < hot_until` must cool down in
@@ -10101,15 +10247,26 @@ mod tests {
             peer_wb
                 .set_read_timeout(Some(Duration::from_secs(2)))
                 .unwrap();
-            // Saturate OS send buffer on `fd_wb` before binding the ring:
+            // Saturate both `peer_wb`'s `SO_RCVBUF` and `fd_wb`'s `SO_SNDBUF`
+            // across loopback ACK settling before binding the ring:
             let mut saturated_bytes = 0usize;
             let fill_chunk = vec![b'S'; 16 * 1024];
-            loop {
-                match net.send(fd_wb, &fill_chunk) {
-                    Ok(n) => saturated_bytes += n,
-                    Err(e) if e == errno::EAGAIN => break,
-                    Err(e) => panic!("unexpected send error while saturating socket: {e}"),
+            for _ in 0..3 {
+                loop {
+                    match net.send(fd_wb, &fill_chunk) {
+                        Ok(n) => saturated_bytes += n,
+                        Err(e) if e == errno::EAGAIN => break,
+                        Err(e) => panic!("unexpected send error while saturating socket: {e}"),
+                    }
                 }
+                loop {
+                    match net.send(fd_wb, &[b'S'; 1]) {
+                        Ok(n) => saturated_bytes += n,
+                        Err(e) if e == errno::EAGAIN => break,
+                        Err(e) => panic!("unexpected 1B send error while saturating socket: {e}"),
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(2));
             }
             net.stream_ring_bind(fd_wb, base_gpa + off_wb as u64, HOSTSOCK_RING_BYTES as u32)
                 .unwrap();
@@ -10172,7 +10329,188 @@ mod tests {
                     std::thread::sleep(Duration::from_micros(50));
                 }
             }
+            // (f) Late guest TX arriving after `fetch_tx_step` right as
+            //     `hot_until` expires must trigger `repump_tx == true` in
+            //     `finalize_pump_in_mem` instead of stranding `OFF_TX_BUF`.
+            {
+                let expired = std::time::Instant::now() - Duration::from_micros(1);
+                {
+                    let sock = net.table.get(fd_wb).unwrap();
+                    let mut s = lock(&sock);
+                    let ring = s.stream_ring.as_mut().unwrap();
+                    ring.hot_until = Some(expired);
+                    ring.tx_active_flag = true;
+                }
+                scratch.write_u32(off_wb + OFF_HOST_TX_ACTIVE, 1, Ordering::SeqCst);
+                scratch.guest_write_tx(off_wb, b"LATE-EXPIRY");
+                let mut repump = false;
+                let mut out = RingPumpOutcome::default();
+                scratch
+                    .with_user_scratch(off_wb, HOSTSOCK_RING_BYTES, &mut |mem| {
+                        let sock = net.table.get(fd_wb).unwrap();
+                        let mut s = lock(&sock);
+                        repump = s
+                            .stream_ring
+                            .as_mut()
+                            .unwrap()
+                            .finalize_pump_in_mem(
+                                mem,
+                                true,
+                                false,
+                                false,
+                                true,
+                                false,
+                                std::time::Instant::now(),
+                                &mut out,
+                            )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                assert!(
+                    repump,
+                    "finalize_pump_in_mem must request repump_tx when TX bytes arrive at hot_until expiry"
+                );
+                assert!(net.pump_rings_once().is_ok());
+                let mut late_rx = [0u8; 11];
+                peer_wb.read_exact(&mut late_rx).unwrap();
+                assert_eq!(&late_rx, b"LATE-EXPIRY");
+            }
             net.close(fd_wb).unwrap();
+            assert!(net.is_quiesced());
+        });
+    }
+
+    #[test]
+    fn stream_ring_rx_low_water_cooldown_drains_tail_bytes_and_eof_without_second_kick() {
+        use crate::async_calls::{ASYNC_COMPLETE_VECTOR, PvIrqWaker, SmpReactor};
+        use std::io::Write;
+        use std::net::Shutdown;
+
+        struct ChannelIrqWaker(std::sync::mpsc::Sender<u8>);
+        impl PvIrqWaker for ChannelIrqWaker {
+            fn signal_pv_irq(&self, _vcpu_id: usize, vector: u8) -> bool {
+                let _ = self.0.send(vector);
+                true
+            }
+        }
+
+        let caller_rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        caller_rt.block_on(async {
+            let base_gpa = 0x7f80_0000u64;
+            let scratch = TestRingScratch::new(base_gpa, 2 * HOSTSOCK_RING_BYTES);
+            let net = Arc::new(open_net());
+            net.set_user_scratch(Some(scratch.clone()));
+            let calls = Arc::new(PendingCalls::default());
+            let reactor = SmpReactor::with_net(Arc::clone(&calls), Arc::clone(&net)).unwrap();
+            let (irq_tx, irq_rx) = std::sync::mpsc::channel();
+            let waker: Arc<dyn PvIrqWaker> = Arc::new(ChannelIrqWaker(irq_tx));
+
+            // 1. `36 KiB` + `EOF` burst: fills `32 KiB` (`OFF_HOST_RX_PARKED == 1`),
+            //    guest reads `4 KiB` (`free < 16 KiB`) + 1 `stream_kick`
+            //    (`OFF_HOST_RX_PARKED == 0`, `rx_low_water_pending` armed), then
+            //    sleeping past `HOT_RING_WINDOW` (`100 µs`) with zero further
+            //    kicks must unthrottle `socket_ring_io_read`, drain the remaining
+            //    `4 KiB` + `EOF`, and deliver `0xf4` when `OFF_GUEST_RX_NEED_WAKE`
+            //    is armed.
+            let payload: Vec<u8> = (0..(36 * 1024))
+                .map(|i| ((i * 29 + 7) % 251) as u8)
+                .collect();
+            scratch.init_valid_header(0);
+            let (fd, mut peer) = connected_tcp_pair(&net);
+            net.stream_ring_bind(fd, base_gpa, HOSTSOCK_RING_BYTES as u32)
+                .unwrap();
+
+            {
+                let _step_guard = reactor.arm_step(Arc::clone(&waker));
+                peer.write_all(&payload).unwrap();
+                peer.shutdown(Shutdown::Write).unwrap();
+
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while scratch.read_u32(OFF_RX_TAIL, Ordering::Acquire) < RING_RX_CAP
+                    || scratch.read_u32(OFF_HOST_RX_PARKED, Ordering::Acquire) != 1
+                {
+                    assert!(std::time::Instant::now() < deadline);
+                    std::thread::sleep(Duration::from_micros(50));
+                }
+                assert_eq!(scratch.read_u32(OFF_RX_EOF, Ordering::Acquire), 0);
+
+                // Guest consumes `8 KiB` (`free = 8 KiB < 16 KiB` low-water
+                // threshold) with `OFF_GUEST_RX_NEED_WAKE == 0`, then kicks once
+                // because `OFF_HOST_RX_PARKED` was `1`.
+                let mut got = scratch.guest_read_rx(0, 8 * 1024);
+                assert_eq!(got.len(), 8 * 1024);
+                scratch.write_u32(OFF_GUEST_RX_NEED_WAKE, 0, Ordering::SeqCst);
+                net.stream_kick(fd).unwrap();
+                assert_eq!(scratch.read_u32(OFF_HOST_RX_PARKED, Ordering::Acquire), 0);
+
+                // Sleep past `100 µs` `HOT_RING_WINDOW` with ZERO further kicks:
+                // `hl-smp-reactor` must clear `rx_low_water_pending` on `hot_until`
+                // expiry, drain the remaining `4 KiB` (`OFF_RX_TAIL == 36 KiB`)
+                // plus `OFF_RX_EOF == 1`, and deliver `0xf4`.
+                while irq_rx.try_recv().is_ok() {}
+                scratch.write_u32(OFF_GUEST_RX_NEED_WAKE, 1, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + Duration::from_secs(2);
+                while scratch.read_u32(OFF_RX_TAIL, Ordering::Acquire) < payload.len() as u32
+                    || scratch.read_u32(OFF_RX_EOF, Ordering::Acquire) != 1
+                {
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "tail 4 KiB + EOF stranded after rx_low_water_pending cool-down"
+                    );
+                    std::thread::sleep(Duration::from_micros(100));
+                }
+                assert_eq!(
+                    irq_rx.recv_timeout(Duration::from_secs(2)).unwrap(),
+                    ASYNC_COMPLETE_VECTOR
+                );
+                got.extend_from_slice(&scratch.guest_read_rx(0, 28 * 1024));
+                assert_eq!(got, payload);
+                {
+                    let sock = net.table.get(fd).unwrap();
+                    let s = lock(&sock);
+                    let ring = s.stream_ring.as_ref().unwrap();
+                    assert!(!ring.rx_low_water_pending);
+                    assert!(ring.hot_until.is_none());
+                }
+            }
+            net.close(fd).unwrap();
+
+            // 2. When `!can_be_hot()` (e.g. `tx_shutdown_done == true`), unparking
+            //    from `OFF_HOST_RX_PARKED == 1` with `free < 16 KiB` must never
+            //    defer behind `rx_low_water_pending`, draining tail bytes + `EOF`
+            //    immediately on kick.
+            let payload35: Vec<u8> = (0..(35 * 1024))
+                .map(|i| ((i * 17 + 3) % 251) as u8)
+                .collect();
+            let off2 = HOSTSOCK_RING_BYTES;
+            scratch.init_valid_header(off2);
+            let (fd2, mut peer2) = connected_tcp_pair(&net);
+            net.stream_ring_bind(fd2, base_gpa + off2 as u64, HOSTSOCK_RING_BYTES as u32)
+                .unwrap();
+            net.shutdown(fd2, 1).unwrap();
+            peer2.write_all(&payload35).unwrap();
+            peer2.shutdown(Shutdown::Write).unwrap();
+            net.set_reactor_step_active(true);
+            while scratch.read_u32(off2 + OFF_RX_TAIL, Ordering::Acquire) < RING_RX_CAP
+                || scratch.read_u32(off2 + OFF_HOST_RX_PARKED, Ordering::Acquire) != 1
+            {
+                net.pump_rings_once().unwrap();
+            }
+            let mut got2 = scratch.guest_read_rx(off2, 4 * 1024);
+            scratch.write_u32(off2 + OFF_GUEST_RX_NEED_WAKE, 0, Ordering::SeqCst);
+            net.stream_kick(fd2).unwrap();
+            assert_eq!(
+                scratch.read_u32(off2 + OFF_RX_TAIL, Ordering::Acquire),
+                payload35.len() as u32
+            );
+            assert_eq!(scratch.read_u32(off2 + OFF_RX_EOF, Ordering::Acquire), 1);
+            got2.extend_from_slice(&scratch.guest_read_rx(off2, 32 * 1024));
+            assert_eq!(got2, payload35);
+            net.set_reactor_step_active(false);
+            net.close(fd2).unwrap();
             assert!(net.is_quiesced());
         });
     }

@@ -995,7 +995,10 @@ fn cpu_lines_after(out: &str, head: &str) -> Vec<u32> {
 
 // ── 1-to-1 PausedMachine live move, external quiescence & SMP litmus (#1–#3, #5, #6) ──
 
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[cfg(any(
+    all(target_os = "linux", target_arch = "x86_64"),
+    all(target_os = "macos", target_arch = "aarch64")
+))]
 mod stopped_machine_litmus {
     use std::path::{Path, PathBuf};
     use std::process::Command;
@@ -1006,13 +1009,46 @@ mod stopped_machine_litmus {
 
     use hyperlight_unikraft::hyperlight_host::HyperlightError;
     use hyperlight_unikraft::{
-        AppSandbox, Error, Exec, Mount, NetworkPolicy, SandboxBuilder, Yield,
+        AppSandbox, Error, Exec, Mount, NetworkPolicy, PAUSED_MACHINE_FORMAT_VERSION,
+        PausedBackendKind, SandboxBuilder, Yield,
     };
 
     const DEFAULT_NATIVE_SCRATCH_MB: usize = 24;
 
     fn syscall_rootfs() -> PathBuf {
-        PathBuf::from(std::env::var_os("HLUK_SMP_SYSCALL_ROOTFS").expect("HLUK_SMP_SYSCALL_ROOTFS"))
+        if let Some(p) = std::env::var_os("HLUK_SMP_SYSCALL_ROOTFS") {
+            return PathBuf::from(p);
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        for rel in [
+            "build-elfloader/python-rootfs.cpio",
+            "build-elfloader/python.cpio",
+        ] {
+            let candidate = root.join(rel);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        panic!("HLUK_SMP_SYSCALL_ROOTFS must point to python-rootfs.cpio");
+    }
+
+    fn expected_backend_kind() -> PausedBackendKind {
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        {
+            PausedBackendKind::HvfAarch64
+        }
+        #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
+        {
+            if Path::new("/dev/mshv").exists() {
+                PausedBackendKind::MshvX86_64
+            } else {
+                PausedBackendKind::KvmX86_64
+            }
+        }
+        #[cfg(all(not(feature = "mshv"), target_os = "linux", target_arch = "x86_64"))]
+        {
+            PausedBackendKind::KvmX86_64
+        }
     }
 
     fn litmus_vcpus() -> u32 {
@@ -1043,10 +1079,10 @@ mod stopped_machine_litmus {
         match std::env::var_os("HLUK_SMP_SYSCALL_KERNEL") {
             Some(kernel) => SandboxBuilder::from_kernel(&kernel).smp_cpl0_syscalls(true),
             #[cfg(feature = "smp-embedded-guest")]
-            None => SandboxBuilder::from_embedded_smp_cpl0(),
+            None => SandboxBuilder::from_embedded_smp_elf(),
             #[cfg(not(feature = "smp-embedded-guest"))]
             None => panic!(
-                "HLUK_SMP_SYSCALL_KERNEL must name the unified elfloader_hyperlight-x86_64 \
+                "HLUK_SMP_SYSCALL_KERNEL must name the SMP elfloader \
                  (or enable `smp-embedded-guest`)"
             ),
         }
@@ -1077,17 +1113,19 @@ mod stopped_machine_litmus {
         make_builder: impl FnOnce() -> SandboxBuilder,
     ) {
         if step_idx.is_multiple_of(restore_period) || step_idx == total_steps {
-            let paused = sb.pause_kvm_smp().unwrap();
+            let paused = sb.pause_smp().unwrap();
             assert_eq!(paused.num_vcpus(), vcpus);
-            *sb = make_builder().restore_paused_kvm_smp(paused).unwrap();
+            assert_eq!(paused.backend_kind(), Some(expected_backend_kind()));
+            *sb = make_builder().restore_paused_smp(paused).unwrap();
             *handle = sb.interrupt_handle();
         } else if step_idx.is_multiple_of(resume_period) {
-            let paused = sb.pause_kvm_smp().unwrap();
+            let paused = sb.pause_smp().unwrap();
             assert_eq!(paused.num_vcpus(), vcpus);
-            sb.resume_paused_kvm_smp(paused).unwrap();
+            assert_eq!(paused.backend_kind(), Some(expected_backend_kind()));
+            sb.resume_paused_smp(paused).unwrap();
             assert!(!handle.dropped());
         } else {
-            sb.move_kvm_smp().unwrap();
+            sb.move_smp().unwrap();
             assert!(!handle.dropped());
         }
     }
@@ -1129,7 +1167,8 @@ mod stopped_machine_litmus {
     }
 
     /// Compile `tests/fixtures/smp/hl_litmusdriver.rs` once offline into a static-PIE
-    /// Linux x86-64 ELF and wrap it in a `newc` CPIO archive (`HLUK_SMP_LITMUS_CPIO` overrides).
+    /// Linux ELF (`x86_64` or `aarch64`) and wrap it in a `newc` CPIO archive
+    /// (`HLUK_SMP_LITMUS_CPIO` overrides).
     fn litmus_driver_cpio() -> &'static Path {
         static CPIO_PATH: OnceLock<PathBuf> = OnceLock::new();
         CPIO_PATH
@@ -1145,13 +1184,21 @@ mod stopped_machine_litmus {
                 let elf_path = out_dir.join("hl_litmusdriver.elf");
                 let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
 
+                #[cfg(target_arch = "x86_64")]
+                let (musl_target, gnu_target) =
+                    ("x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu");
+                #[cfg(target_arch = "aarch64")]
+                let (musl_target, gnu_target) =
+                    ("aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu");
+
                 let musl_status = Command::new(&rustc)
                     .args([
                         "--edition=2024",
                         "-O",
                         "-D",
                         "warnings",
-                        "--target=x86_64-unknown-linux-musl",
+                        "--target",
+                        musl_target,
                         "-C",
                         "linker=rust-lld",
                         "-C",
@@ -1185,6 +1232,8 @@ mod stopped_machine_litmus {
                             "-O",
                             "-D",
                             "warnings",
+                            "--target",
+                            gnu_target,
                             "-C",
                             "panic=abort",
                             "-C",
@@ -1220,12 +1269,14 @@ mod stopped_machine_litmus {
     }
 
     /// External-resource quiescence check: an SMP sandbox with `fs_*` and `net_*`
-    /// registered permits `move_kvm_smp`, `pause_kvm_smp`, and
-    /// `restore_paused_kvm_smp` when all guest handles are closed, and refuses
-    /// deterministically while a guest socket descriptor is open without
-    /// poisoning the source sandbox.
+    /// registered permits `move_smp`, `pause_smp`, and `restore_paused_smp` when
+    /// all guest handles are closed, refuses deterministically while a guest
+    /// socket or `HostSockRing` is open without poisoning the source sandbox,
+    /// and releases all `8` vCPU slots on `pause_smp` while the revoked source
+    /// `AppSandbox` remains in scope.
     #[tokio::test]
     async fn smp_live_move_refuses_open_socket_until_closed() {
+        assert_eq!(PAUSED_MACHINE_FORMAT_VERSION, 3);
         let rootfs = syscall_rootfs();
         let vcpus = litmus_vcpus();
         let mnt = tempfile::tempdir().unwrap();
@@ -1240,17 +1291,14 @@ mod stopped_machine_litmus {
         sb.run("import socket; state = 100").await.unwrap();
 
         // All handles closed: 1-to-1 in-place move succeeds.
-        sb.move_kvm_smp().unwrap();
+        sb.move_smp().unwrap();
 
         // Open a guest socket and leave it open across the boundary.
         sb.run("sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); state += 1")
             .await
             .unwrap();
 
-        for err in [
-            sb.move_kvm_smp().unwrap_err(),
-            sb.pause_kvm_smp().unwrap_err(),
-        ] {
+        for err in [sb.move_smp().unwrap_err(), sb.pause_smp().unwrap_err()] {
             assert!(
                 matches!(
                     err,
@@ -1270,7 +1318,7 @@ mod stopped_machine_litmus {
         let mut drain_steps = 0usize;
         while !sb.is_external_resources_quiesced() {
             assert!(matches!(
-                sb.move_kvm_smp().unwrap_err(),
+                sb.move_smp().unwrap_err(),
                 Error::Hyperlight(HyperlightError::InvalidPausedMachine { .. })
             ));
             assert!(
@@ -1280,10 +1328,10 @@ mod stopped_machine_litmus {
             assert_eq!(sb.step().await.unwrap(), Yield::Blocked { until: None });
             drain_steps += 1;
         }
-        sb.move_kvm_smp().unwrap();
+        sb.move_smp().unwrap();
 
-        // Also verify a bound TCP `HostSockRing` blocks `move_kvm_smp` and
-        // `pause_kvm_smp` while open, then permits both once closed.
+        // Also verify a bound TCP `HostSockRing` blocks `move_smp` and
+        // `pause_smp` while open, then permits both once closed.
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let accept_thr = std::thread::spawn(move || {
@@ -1305,10 +1353,7 @@ mod stopped_machine_litmus {
         .unwrap();
         let peer = accept_thr.join().unwrap();
         assert!(!sb.is_external_resources_quiesced());
-        for err in [
-            sb.move_kvm_smp().unwrap_err(),
-            sb.pause_kvm_smp().unwrap_err(),
-        ] {
+        for err in [sb.move_smp().unwrap_err(), sb.pause_smp().unwrap_err()] {
             assert!(
                 matches!(
                     err,
@@ -1322,7 +1367,7 @@ mod stopped_machine_litmus {
         let mut ring_drain_steps = 0usize;
         while !sb.is_external_resources_quiesced() {
             assert!(matches!(
-                sb.move_kvm_smp().unwrap_err(),
+                sb.move_smp().unwrap_err(),
                 Error::Hyperlight(HyperlightError::InvalidPausedMachine { .. })
             ));
             assert!(
@@ -1332,16 +1377,40 @@ mod stopped_machine_litmus {
             assert_eq!(sb.step().await.unwrap(), Yield::Blocked { until: None });
             ring_drain_steps += 1;
         }
-        sb.move_kvm_smp().unwrap();
+        sb.move_smp().unwrap();
 
-        let paused = sb.pause_kvm_smp().unwrap();
+        let paused = sb.pause_smp().unwrap();
         assert_eq!(paused.num_vcpus(), vcpus);
-        let mut sb = make().restore_paused_kvm_smp(paused).unwrap();
+        assert_eq!(paused.backend_kind(), Some(expected_backend_kind()));
+        let (cfg_len, rw_len, scratch_len) = paused.serialized_byte_sizes().unwrap();
+        assert!(cfg_len > 0 && rw_len > 0 && scratch_len > 0);
+        let mut sb = make().restore_paused_smp(paused).unwrap();
         sb.run("with open('/mnt/work/seed.txt') as f: tag = f.read().strip()\nprint(f'state={state}:{tag}')")
             .await
             .unwrap();
         let out = sb.drain_output();
         assert!(out.contains("state=104:ok"), "{out:?}");
+        drop(sb);
+
+        // Verify an 8-vCPU `pause_smp` -> `restore_paused_smp` succeeds while
+        // the revoked 8-vCPU source `AppSandbox` remains in scope (exercising
+        // Stage-2 `MAX_CPUS == 8` vCPU reservation release on HVF).
+        let cpio = litmus_driver_cpio();
+        let scratch_mb = native_scratch_mb();
+        let mut src_8v = native_litmus_builder(cpio, 8, scratch_mb).boot().unwrap();
+        src_8v.run("spawn 8").await.unwrap();
+        assert!(src_8v.drain_output().contains("spawned:8:cpus=0xff"));
+        let paused_8v = src_8v.pause_smp().unwrap();
+        assert_eq!(paused_8v.num_vcpus(), 8);
+        assert_eq!(paused_8v.backend_kind(), Some(expected_backend_kind()));
+        let mut dst_8v = native_litmus_builder(cpio, 8, scratch_mb)
+            .restore_paused_smp(paused_8v)
+            .unwrap();
+        assert!(src_8v.move_smp().is_err());
+        dst_8v.run("ckpt 88").await.unwrap();
+        assert!(dst_8v.drain_output().contains("ckpt-ok:88:cpus=0xff"));
+        dst_8v.run("shutdown").await.unwrap();
+        drop(src_8v);
     }
 
     async fn run_native_litmus_1_mmap_dontneed_moves(iters: usize) {
@@ -1360,15 +1429,15 @@ mod stopped_machine_litmus {
             "expected all {vcpus} vCPUs populated, got {spawn_out:?}"
         );
 
-        // Verify `GuestConfig.result` survives `pause_kvm_smp` -> `restore_paused_kvm_smp`.
+        // Verify `GuestConfig.result` survives `pause_smp` -> `restore_paused_smp`.
         sb.submit(Exec::Call {
             function: "echo".into(),
             input: "paused-call-result".into(),
         })
         .unwrap();
-        let paused_call = sb.pause_kvm_smp().unwrap();
+        let paused_call = sb.pause_smp().unwrap();
         sb = native_litmus_builder(cpio, vcpus, scratch_mb)
-            .restore_paused_kvm_smp(paused_call)
+            .restore_paused_smp(paused_call)
             .unwrap();
         assert_eq!(sb.step().await.unwrap(), Yield::CallDone);
         assert_eq!(
@@ -1699,7 +1768,7 @@ mod stopped_machine_litmus {
                 "vcpus={vcpus} batch1: {out1:?}"
             );
             assert!(sb.is_external_resources_quiesced());
-            sb.move_kvm_smp().unwrap();
+            sb.move_smp().unwrap();
 
             sb.run(format!("litmus3 {vcpus} {rounds}")).await.unwrap();
             let out2 = sb.drain_output();
@@ -1709,9 +1778,9 @@ mod stopped_machine_litmus {
             );
             assert!(sb.is_external_resources_quiesced());
 
-            let paused = sb.pause_kvm_smp().unwrap();
+            let paused = sb.pause_smp().unwrap();
             let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
-                .restore_paused_kvm_smp(paused)
+                .restore_paused_smp(paused)
                 .unwrap();
             sb.run(format!("litmus3 {vcpus} 2")).await.unwrap();
             let out3 = sb.drain_output();
@@ -1790,15 +1859,15 @@ mod stopped_machine_litmus {
             let (churn1, cpus1) = assert_litmus5_multi_vcpu(&out1, &want_prefix, vcpus);
             assert!(sb.is_external_resources_quiesced());
 
-            sb.move_kvm_smp().unwrap();
+            sb.move_smp().unwrap();
             sb.run(format!("litmus5 {waves} {pipes}")).await.unwrap();
             let out2 = sb.drain_output();
             let (churn2, cpus2) = assert_litmus5_multi_vcpu(&out2, &want_prefix, vcpus);
             assert!(sb.is_external_resources_quiesced());
 
-            let paused = sb.pause_kvm_smp().unwrap();
+            let paused = sb.pause_smp().unwrap();
             let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
-                .restore_paused_kvm_smp(paused)
+                .restore_paused_smp(paused)
                 .unwrap();
             let post_want_fnv = expected_pipeline_xor_fnv(1, pipes);
             let post_want_prefix = format!(
@@ -1863,15 +1932,15 @@ mod stopped_machine_litmus {
             let cpus1 = assert_fence_multi_vcpu(&out1, &want_prefix, vcpus);
             assert!(sb.is_external_resources_quiesced());
 
-            sb.move_kvm_smp().unwrap();
+            sb.move_smp().unwrap();
             sb.run(format!("fence {vcpus} {rounds}")).await.unwrap();
             let out2 = sb.drain_output();
             let cpus2 = assert_fence_multi_vcpu(&out2, &want_prefix, vcpus);
             assert!(sb.is_external_resources_quiesced());
 
-            let paused = sb.pause_kvm_smp().unwrap();
+            let paused = sb.pause_smp().unwrap();
             let mut sb = native_litmus_builder(cpio, vcpus, scratch_mb)
-                .restore_paused_kvm_smp(paused)
+                .restore_paused_smp(paused)
                 .unwrap();
             let post_probes = 1 + u64::from(vcpus);
             let post_prefix =
@@ -1933,14 +2002,14 @@ mod stopped_machine_litmus {
                 "round {round}: {ckpt_out:?}"
             );
             let fresh_paused = if round % 2 == 1 {
-                // Exercise `pause_kvm_smp` -> `restore_paused_kvm_smp` chaining without token reuse.
-                let hop = ckpt_sb.pause_kvm_smp().unwrap();
-                let mut chained = builder().restore_paused_kvm_smp(hop).unwrap();
+                // Exercise `pause_smp` -> `restore_paused_smp` chaining without token reuse.
+                let hop = ckpt_sb.pause_smp().unwrap();
+                let mut chained = builder().restore_paused_smp(hop).unwrap();
                 chained.run(format!("ckpt {round}")).await.unwrap();
                 let _ = chained.drain_output();
-                chained.pause_kvm_smp().unwrap()
+                chained.pause_smp().unwrap()
             } else {
-                ckpt_sb.pause_kvm_smp().unwrap()
+                ckpt_sb.pause_smp().unwrap()
             };
 
             let workload = match round % 3 {
@@ -1957,7 +2026,7 @@ mod stopped_machine_litmus {
             assert!(!persistent_handle.dropped());
 
             // Recover `victim` in place onto the fresh PausedMachine under the same InterruptHandle.
-            victim.resume_paused_kvm_smp(fresh_paused).unwrap();
+            victim.resume_paused_smp(fresh_paused).unwrap();
             assert!(Arc::ptr_eq(&persistent_handle, &victim.interrupt_handle()));
             assert!(!persistent_handle.dropped());
 
@@ -1965,7 +2034,7 @@ mod stopped_machine_litmus {
             let out = victim.drain_output();
             let want = format!("recovered={round}:pong:{round}:{want_mask}");
             assert!(out.contains(&want), "round {round}: {out:?}");
-            victim.move_kvm_smp().unwrap();
+            victim.move_smp().unwrap();
         }
 
         victim.run("shutdown").await.unwrap();
@@ -2047,7 +2116,7 @@ mod stopped_machine_litmus {
             .await
             .unwrap();
         let _ = ckpt.drain_output();
-        let fresh_paused = ckpt.pause_kvm_smp().unwrap();
+        let fresh_paused = ckpt.pause_smp().unwrap();
 
         let persistent_handle = sb.interrupt_handle();
         sb = kill_running_call(
@@ -2078,7 +2147,7 @@ while True:
             ),
             Duration::from_millis(5),
         );
-        sb.resume_paused_kvm_smp(fresh_paused).unwrap();
+        sb.resume_paused_smp(fresh_paused).unwrap();
         assert!(Arc::ptr_eq(&persistent_handle, &sb.interrupt_handle()));
         sb.run("print(ckpt_tag, hyperlight.call('litmus_ping', 'ok'))")
             .await
@@ -2452,8 +2521,9 @@ spin()
     }
 
     /// Non-KVM SMP backends (Linux MSHV, Windows WHP, and macOS Apple Silicon
-    /// HVF) refuse Linux x86-64 KVM `PausedMachine` live-move operations with
-    /// `HyperlightError::NotSupported` without poisoning the sandbox.
+    /// HVF) refuse the KVM-only `*_kvm_smp` wrappers with
+    /// `HyperlightError::NotSupported` without poisoning the sandbox, while
+    /// `move_smp` succeeds on MSHV and HVF (and returns `NotSupported` on WHP).
     #[tokio::test]
     async fn non_kvm_smp_refuses_stopped_machine_live_move() {
         use hyperlight_unikraft::Error;
@@ -2461,8 +2531,7 @@ spin()
 
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
         if !Path::new("/dev/mshv").exists() && Path::new("/dev/kvm").exists() {
-            // Active backend is Linux x86-64 KVM, where stopped-machine live
-            // move is supported and exercised by `stopped_machine_litmus`.
+            // Active backend is Linux x86-64 KVM, where `*_kvm_smp` is supported.
             return;
         }
 
@@ -2489,6 +2558,16 @@ spin()
                 "expected NotSupported on non-KVM SMP backend, got: {err:?}"
             );
         }
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        assert!(matches!(
+            sb.move_smp().unwrap_err(),
+            Error::Hyperlight(HyperlightError::NotSupported { .. })
+        ));
+        #[cfg(any(
+            all(feature = "mshv", target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        ))]
+        sb.move_smp().unwrap();
         sb.run("/mnt/bin/hello").await.unwrap();
         assert!(sb.drain_output().contains("Hello"));
     }
@@ -2629,24 +2708,24 @@ print(f"BSP_PARK_0XF4_OK r1={{r1}} r2={{r2}} pkt={{pkt}} ap_rounds={{ap_rounds[0
     /// and `shutdown(SHUT_WR)` half-closes, verifying `HostSockRing` binds on
     /// every connection, eliminates `net_send`/`net_recvfrom`, slashes
     /// `VirtqNotify` exits by `> 80%`, and quiesces cleanly on close.
+    fn profile_host_count(report: &str, func: &str) -> u64 {
+        let prefix = format!("host {func}");
+        report
+            .lines()
+            .find_map(|line| {
+                let rest = line.strip_prefix(&prefix)?;
+                if !rest.starts_with(' ') {
+                    return None;
+                }
+                rest.split_whitespace().next()?.parse::<u64>().ok()
+            })
+            .unwrap_or(0)
+    }
+
     #[tokio::test]
     async fn smp_8vcpu_hostsock_stream_ring_concurrent_pipeline_and_backpressure() {
         use std::io::{Read, Write};
         use std::net::{Shutdown, TcpListener};
-
-        fn profile_host_count(report: &str, func: &str) -> u64 {
-            let prefix = format!("host {func}");
-            report
-                .lines()
-                .find_map(|line| {
-                    let rest = line.strip_prefix(&prefix)?;
-                    if !rest.starts_with(' ') {
-                        return None;
-                    }
-                    rest.split_whitespace().next()?.parse::<u64>().ok()
-                })
-                .unwrap_or(0)
-        }
 
         let py_rootfs = env_path(
             "HLUK_SMP_SYSCALL_ROOTFS",
@@ -2850,6 +2929,238 @@ print("SMP_8V_HOSTSOCK_RING_OK", flush=True)
             sb.is_external_resources_quiesced(),
             "all 8 sockets and StreamRings must be quiesced after close"
         );
+    }
+
+    /// 100-turn sequential `send -> epoll_wait -> recv` ping-pong across `2..8`
+    /// vCPUs, verifying that `Net::stream_kick` immediate pumping, the `100 us`
+    /// `hl-smp-reactor` `OFF_HOST_TX_ACTIVE` hot-poll window, and Unikraft's
+    /// `15 us` `epoll_wait` ring spin collapse both `VirtqNotify` and `ParkVcpu`
+    /// exits to near zero.
+    #[tokio::test]
+    async fn smp_hostsock_stream_ring_ping_pong_zero_exit() {
+        let py_rootfs = env_path(
+            "HLUK_SMP_SYSCALL_ROOTFS",
+            &[
+                "build-elfloader/python-rootfs.cpio",
+                "build-elfloader/python.cpio",
+            ],
+        );
+        let sealed = Arc::new(SealedSmpInitrd::from_file(&py_rootfs).unwrap());
+        let turns: usize = 100;
+
+        for vcpus in vcpu_sweep() {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let host_port = listener.local_addr().unwrap().port();
+
+            let server = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream.set_nodelay(true).unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                stream
+                    .set_write_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+
+                let mut buf = [0u8; 16];
+                stream.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"WARMUP--00000000");
+                stream.write_all(&buf).unwrap();
+
+                stream.read_exact(&mut buf).unwrap();
+                assert_eq!(&buf, b"HOTWAKE-00000000");
+                stream.set_nonblocking(true).unwrap();
+                let deadline = Instant::now() + Duration::from_secs(30);
+                let mut wpos = 0usize;
+                while wpos < buf.len() {
+                    match stream.write(&buf[wpos..]) {
+                        Ok(n) => wpos += n,
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            assert!(Instant::now() < deadline, "server hotwake write timeout");
+                            std::hint::spin_loop();
+                        }
+                        Err(e) => panic!("server hotwake write error: {e}"),
+                    }
+                }
+
+                for turn in 0..turns {
+                    let mut rpos = 0usize;
+                    while rpos < buf.len() {
+                        match stream.read(&mut buf[rpos..]) {
+                            Ok(0) => return,
+                            Ok(n) => rpos += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(Instant::now() < deadline, "server read timeout at {turn}");
+                                std::hint::spin_loop();
+                            }
+                            Err(e) => panic!("server read error at turn {turn}: {e}"),
+                        }
+                    }
+                    let seq = u32::from_le_bytes(buf[..4].try_into().unwrap()) as usize;
+                    assert_eq!(seq, turn, "ping-pong sequence mismatch");
+                    let mut wpos = 0usize;
+                    while wpos < buf.len() {
+                        match stream.write(&buf[wpos..]) {
+                            Ok(n) => wpos += n,
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                assert!(
+                                    Instant::now() < deadline,
+                                    "server write timeout at {turn}"
+                                );
+                                std::hint::spin_loop();
+                            }
+                            Err(e) => panic!("server write error at turn {turn}: {e}"),
+                        }
+                    }
+                }
+            });
+
+            let mut sb = smp_kernel_base()
+                .sealed_smp_initrd((*sealed).clone())
+                .entry("/usr/local/bin/hl_pydriver")
+                .scratch_mb(256)
+                .vcpus(vcpus)
+                .network(NetworkPolicy::AllowAll)
+                .profile(true)
+                .echo_output(false)
+                .boot()
+                .unwrap();
+
+            sb.run(format!(
+                r#"
+import select, socket, struct, threading, time, zlib
+warm_thr = threading.Thread(target=lambda: time.sleep(0.002))
+warm_thr.start()
+warm_thr.join()
+ping_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+ping_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+ping_sock.connect(("127.0.0.1", {host_port}))
+ping_ep = select.epoll()
+ping_ep.register(ping_sock.fileno(), select.EPOLLIN)
+ping_sock.sendall(b"WARMUP--00000000")
+assert ping_ep.poll(5.0)
+assert ping_sock.recv(16) == b"WARMUP--00000000"
+msgs = [struct.pack("<I12s", i, b"pingpong-v7!") for i in range({turns})]
+bg_buf = bytes((i * 131) & 0xff for i in range(65536))
+"#
+            ))
+            .await
+            .unwrap();
+            let setup_report = sb.profile().report();
+            assert_eq!(
+                profile_host_count(&setup_report, "net_stream_ring_bind"),
+                1,
+                "expected 1 HostSockRing bind during warmup:\n{setup_report}"
+            );
+
+            sb.profile().reset();
+            let before = sb.smp_exit_stats().unwrap();
+
+            sb.run(
+                r#"
+stop_bg = False
+ap_ready = False
+def bg_spin():
+    global ap_ready
+    ap_ready = True
+    while not stop_bg:
+        zlib.compress(bg_buf, 6)
+bg_thr = threading.Thread(target=bg_spin)
+bg_thr.start()
+try:
+    while not ap_ready:
+        pass
+    ping_sock.sendall(b"HOTWAKE-00000000")
+    assert ping_ep.poll(5.0)
+    assert ping_sock.recv(16) == b"HOTWAKE-00000000"
+
+    t0 = time.monotonic_ns()
+    for i, msg in enumerate(msgs):
+        ping_sock.sendall(msg)
+        evs = ping_ep.poll(5.0)
+        assert evs, f"epoll timeout at turn {i}"
+        got = ping_sock.recv(16)
+        while len(got) < 16:
+            chunk = ping_sock.recv(16 - len(got))
+            assert chunk, f"unexpected EOF at turn {i}"
+            got += chunk
+        assert got == msg, (i, got)
+    dt_us = (time.monotonic_ns() - t0) // 1000
+finally:
+    stop_bg = True
+    bg_thr.join()
+print(f"SMP_PINGPONG_RING_OK loop_us={dt_us}", flush=True)
+"#,
+            )
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "vcpus={vcpus} ping-pong HostSockRing failed ({e:?}): {}",
+                    sb.drain_output()
+                )
+            });
+
+            server.join().unwrap();
+            let after = sb.smp_exit_stats().unwrap();
+            let delta = after - before;
+            let out = sb.drain_output();
+            let report = sb.profile().report();
+            assert!(
+                out.contains("SMP_PINGPONG_RING_OK"),
+                "vcpus={vcpus} unexpected guest output: {out:?}\n{report}"
+            );
+
+            let legacy_io = profile_host_count(&report, "net_send")
+                + profile_host_count(&report, "net_recvfrom")
+                + profile_host_count(&report, "net_poll")
+                + profile_host_count(&report, "net_wait");
+            assert_eq!(
+                legacy_io, 0,
+                "vcpus={vcpus} expected 0 legacy net_* calls during ping-pong:\n{report}"
+            );
+
+            let kicks = profile_host_count(&report, "net_stream_kick");
+            let baseline_virtq_exits = (turns * 2) as u64;
+            let reduction_pct =
+                100.0 * (1.0 - (delta.virtq_notify_exits as f64 / baseline_virtq_exits as f64));
+            println!(
+                "SMP_PINGPONG_HOSTSOCK_RING_STATS: vcpus={vcpus} turns={turns} kicks={kicks} virtq_notify_exits={} reduction={reduction_pct:.1}% park_vcpu_exits={} halt_exits={} vm_exits={} out={:?}",
+                delta.virtq_notify_exits,
+                delta.park_vcpu_exits,
+                delta.halt_exits,
+                delta.vm_exits,
+                out.trim(),
+            );
+            assert!(
+                kicks <= 20 && delta.virtq_notify_exits <= 35 && delta.halt_exits <= 5,
+                "vcpus={vcpus} expected near-zero kicks/VirtqNotify/Halt exits across {turns} ping-pong turns: \
+                 kicks={kicks} virtq_notify_exits={} halt_exits={} (delta={delta:?})\n{report}",
+                delta.virtq_notify_exits,
+                delta.halt_exits,
+            );
+            // Each `0xf4` RX wakeup parks BSP 0 at most once per turn without
+            // halting the epoch (`halt_exits <= 5`, vs 100 epoch halts + 200+
+            // VirtqNotify exits without hot-polling).
+            let max_park_exits = (turns as u64) + 25;
+            assert!(
+                delta.park_vcpu_exits <= max_park_exits,
+                "vcpus={vcpus} unexpected ParkVcpu exits across {turns} ping-pong turns: \
+                 park_vcpu_exits={} max={max_park_exits} (delta={delta:?})\n{report}",
+                delta.park_vcpu_exits,
+            );
+
+            sb.run("ping_ep.close(); ping_sock.close()").await.unwrap();
+            for _ in 0..8 {
+                if sb.is_external_resources_quiesced() {
+                    break;
+                }
+                let _ = sb.step().await;
+            }
+            assert!(
+                sb.is_external_resources_quiesced(),
+                "vcpus={vcpus} ping-pong socket and StreamRing must quiesce after close"
+            );
+        }
     }
 }
 

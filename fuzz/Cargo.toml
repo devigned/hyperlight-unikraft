@@ -15,7 +15,7 @@ libfuzzer-sys = { version = "0.4", features = ["arbitrary-derive"] }
 hyperlight-unikraft = { path = "..", default-features = false, features = ["fuzzing"] }
 # Arbitrary parameter values, for calls of the wrong shape; the revision the
 # library's hyperlight-host uses (the same release)
-hyperlight-common = { git = "https://github.com/devigned/hyperlight.git", rev = "96eced2d47ebf8904e1bcb3121536b0b4efb8407", features = ["fuzzing"] }
+hyperlight-common = { git = "https://github.com/devigned/hyperlight.git", rev = "87f10b19514e6131e6b73c07e2ba8ca88f106adf", features = ["fuzzing"] }
 tempfile = "3"
 
 [[bin]]

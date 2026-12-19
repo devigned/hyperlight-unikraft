@@ -888,7 +888,7 @@ impl SmpReactor {
         net: Arc<crate::hostnet::Net>,
     ) -> std::io::Result<Self> {
         let runtime = tokio::runtime::Builder::new_current_thread()
-            .event_interval(8)
+            .event_interval(1)
             .enable_all()
             .build()?;
         let runtime_handle = runtime.handle().clone();
@@ -1113,7 +1113,20 @@ fn reactor_thread_main(
                 net.set_reactor_step_active(true);
                 {
                     let _net_guard = ActiveStepNetGuard(&net);
-                    runtime.block_on(run_active_step_loop(&calls, &net, &*waker, &shared, seq));
+                    let calls_step = Arc::clone(&calls);
+                    let net_step = Arc::clone(&net);
+                    let waker_step = Arc::clone(&waker);
+                    let shared_step = Arc::clone(&shared);
+                    let _ = runtime.block_on(runtime.spawn(async move {
+                        run_active_step_loop(
+                            &calls_step,
+                            &net_step,
+                            &*waker_step,
+                            &shared_step,
+                            seq,
+                        )
+                        .await;
+                    }));
                 }
                 net.flush_active_step_rings();
                 calls.set_active_waker(None);
@@ -1135,70 +1148,79 @@ async fn run_active_step_loop(
     seq: u64,
 ) {
     let mut retry_sleep: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
-    futures::future::poll_fn(|cx| {
-        shared.stop_waker.register(cx.waker());
-        loop {
-            if shared.active_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
-                return Poll::Ready(());
-            }
-            let ring_irq_ep = match net.poll_stream_rings(cx) {
-                Ok(ep) => ep,
-                Err(err) => {
-                    calls.record_reactor_error(err);
-                    None
+    loop {
+        let should_yield = futures::future::poll_fn(|cx| {
+            shared.stop_waker.register(cx.waker());
+            loop {
+                if shared.active_seq.load(std::sync::atomic::Ordering::Acquire) != seq {
+                    return Poll::Ready(false);
                 }
-            };
-            let step = calls.poll_reactor_step(cx);
-            let signaled = match (ring_irq_ep, step) {
-                (None, ReactorStep::Pending) => {
+                let (ring_irq_ep, hot_yield) = match net.poll_stream_rings_for_reactor(cx) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        calls.record_reactor_error(err);
+                        (None, false)
+                    }
+                };
+                let step = calls.poll_reactor_step(cx);
+                let signaled = match (ring_irq_ep, step) {
+                    (None, ReactorStep::Pending) => {
+                        retry_sleep = None;
+                        if hot_yield {
+                            return Poll::Ready(true);
+                        }
+                        return Poll::Pending;
+                    }
+                    (Some(ring_ep), ReactorStep::SignalNeeded(epoch)) => {
+                        if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
+                            net.ack_ring_irq(ring_ep);
+                            calls.mark_irq_signaled(epoch);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    (Some(ring_ep), ReactorStep::Pending) => {
+                        if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
+                            net.ack_ring_irq(ring_ep);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    (None, ReactorStep::SignalNeeded(epoch)) => {
+                        if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
+                            calls.mark_irq_signaled(epoch);
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if signaled {
                     retry_sleep = None;
-                    return Poll::Pending;
+                    continue;
                 }
-                (Some(ring_ep), ReactorStep::SignalNeeded(epoch)) => {
-                    if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
-                        net.ack_ring_irq(ring_ep);
-                        calls.mark_irq_signaled(epoch);
-                        true
-                    } else {
-                        false
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_micros(200);
+                let sleep = match &mut retry_sleep {
+                    Some(s) => {
+                        s.as_mut().reset(deadline);
+                        s
                     }
+                    None => retry_sleep.insert(Box::pin(tokio::time::sleep_until(deadline))),
+                };
+                if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
+                    continue;
                 }
-                (Some(ring_ep), ReactorStep::Pending) => {
-                    if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
-                        net.ack_ring_irq(ring_ep);
-                        true
-                    } else {
-                        false
-                    }
-                }
-                (None, ReactorStep::SignalNeeded(epoch)) => {
-                    if waker.signal_pv_irq(0, ASYNC_COMPLETE_VECTOR) {
-                        calls.mark_irq_signaled(epoch);
-                        true
-                    } else {
-                        false
-                    }
-                }
-            };
-            if signaled {
-                retry_sleep = None;
-                continue;
+                return Poll::Pending;
             }
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_micros(200);
-            let sleep = match &mut retry_sleep {
-                Some(s) => {
-                    s.as_mut().reset(deadline);
-                    s
-                }
-                None => retry_sleep.insert(Box::pin(tokio::time::sleep_until(deadline))),
-            };
-            if std::future::Future::poll(sleep.as_mut(), cx).is_ready() {
-                continue;
-            }
-            return Poll::Pending;
+        })
+        .await;
+        if !should_yield {
+            break;
         }
-    })
-    .await;
+        tokio::task::yield_now().await;
+    }
 }
 
 #[cfg(all(test, not(loom)))]

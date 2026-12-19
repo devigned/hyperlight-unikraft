@@ -13,22 +13,23 @@ to one vCPU.
   `SandboxBuilder::smp_cpl0_syscalls`, `SandboxBuilder::sealed_smp_initrd` /
   `SealedSmpInitrd`, `SandboxBuilder::smp_timeout`), the two fixed read-only
   initrd windows, concurrent `fs_*` and `net_*` host-function registration,
-  platform exit telemetry (`AppSandbox::smp_exit_stats`), and Linux x86-64 KVM
-  1-to-1 stopped-machine live move (`PausedMachine`).  Requires no external
-  build-time inputs.
+  platform exit telemetry (`AppSandbox::smp_exit_stats`), and 1-to-1
+  stopped-machine live move (`PausedMachine` across KVM, MSHV, and HVF).
+  Requires no external build-time inputs.
 - `mshv`: enables the Microsoft Hypervisor (`/dev/mshv`) backend on Linux in
   addition to KVM; when combined with `smp`, `SealedSmpInitrd`, fresh-boot SMP,
-  and `AppSandbox::smp_exit_stats` dispatch at runtime between `/dev/mshv` and
-  `/dev/kvm`.
+  `PausedMachine` (`pause_smp` / `resume_paused_smp` / `move_smp` /
+  `restore_paused_smp`), and `AppSandbox::smp_exit_stats` dispatch at runtime
+  between `/dev/mshv` and `/dev/kvm`.
 - `smp-embedded-guest` (implies `smp`): embeds one verified SMP `elfloader` at
   build time, checked in `build.rs` against its pinned SHA-256 and byte length:
   - **Linux and Windows x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
-    (`67bb310f56c2ed6087e493655e6f52383f81d5cff721da7cf7c8244e0f9cda29`),
-    `SMP_CPL0_ELF_SIZE` (`1,109,976` bytes).
+    (`a949bd75d6e12d20dd05d5eba88d96b1533fdc3cde22c4670aec04756e937d3f`),
+    `SMP_CPL0_ELF_SIZE` (`1,114,072` bytes).
   - **macOS Apple Silicon (`HLUK_SMP_ARM64_ELF`, or `HLUK_SMP_CPL0_ELF`):**
     `SMP_ARM64_ELF_SHA256`
-    (`29922b817a5b449fafc316c991cd581d2591e9d269d862b1f7ea60f9e9bfc76e`),
-    `SMP_ARM64_ELF_SIZE` (`1,272,824` bytes).
+    (`7c37786b7a361282fdb10910b41c5baf5909c58830b63ba4b26810d7a9b89fa8`),
+    `SMP_ARM64_ELF_SIZE` (`1,273,176` bytes).
 
 ```sh
 # Linux x86-64 (KVM):
@@ -151,9 +152,11 @@ Two guest boot modes exist at `2..=8` vCPUs:
   lazily bind a `68 KiB` (`17`-page: `4 KiB` header + `32 KiB` RX + `32 KiB` TX)
   shared-memory ring in guest user scratch (`net_stream_ring_bind`,
   `net_stream_ring_unbind`, `net_stream_kick` via `UserScratchHandle`), pumped
-  concurrently by `"hl-smp-reactor"` (and between entries on 1-vCPU) with
-  `SeqCst` Dekker wakeups (`0xf4`), full-window `host_rx_parked` backpressure,
-  and synchronous detach before frame reclamation.
+  immediately on `net_stream_kick` and concurrently by `"hl-smp-reactor"` (and
+  between entries on 1-vCPU) with a `100 us` `OFF_HOST_TX_ACTIVE` hot-poll
+  window, bounded shared-memory peeks, `SeqCst` Dekker cool-down and wakeups
+  (`0xf4`), `15 us` guest `epoll_wait` ring spin, full-window `host_rx_parked`
+  backpressure, and synchronous detach before frame reclamation.
   Deferred policy verdicts (`NetworkPolicy::Filter` and DNS lookups) run off the
   submission path while `TurnTicket` preserves per-socket FIFO I/O order;
   resetting the table advances `epoch` so previously authorized handles fail
@@ -175,41 +178,51 @@ Two guest boot modes exist at `2..=8` vCPUs:
 
 ## 1-to-1 Stopped-Machine Live Move (`PausedMachine`) vs. 1-to-N Snapshots
 
-`PausedMachine` moves one stopped Linux x86-64 KVM split-irqchip SMP machine to
-one fresh KVM VM at identical guest physical addresses without advancing
-`snapshot_generation` or running guest `hl_resume()`.  Linux MSHV, Windows WHP,
-and macOS Apple Silicon HVF support fresh-boot SMP execution (`2..=8` vCPUs) and
-return `HyperlightError::NotSupported` on `pause_kvm_smp`,
-`resume_paused_kvm_smp`, `move_kvm_smp`, and `restore_paused_kvm_smp` without
-poisoning the sandbox.
+`PausedMachine` (format version 3, `PAUSED_MACHINE_FORMAT_VERSION = 3`) moves
+one stopped SMP machine to one fresh VM on the matching hypervisor backend
+(`PausedBackendKind::KvmX86_64`, `PausedBackendKind::MshvX86_64`, or
+`PausedBackendKind::HvfAarch64`) at identical guest physical addresses without
+advancing `snapshot_generation` or running guest `hl_resume()`.  Windows WHP
+supports fresh-boot SMP execution (`2..=8` vCPUs) and returns
+`HyperlightError::NotSupported` on `pause_smp`, `resume_paused_smp`,
+`move_smp`, and `restore_paused_smp` without poisoning the sandbox.  The
+KVM-specific wrappers (`pause_kvm_smp`, `resume_paused_kvm_smp`, `move_kvm_smp`,
+and `restore_paused_kvm_smp`) remain available and return
+`HyperlightError::NotSupported` on non-KVM backends.
 
-On Linux x86-64 KVM, `PausedMachine` is a linear, single-use token (`!Clone`):
+On supported backends, `PausedMachine` is a linear, single-use token (`!Clone`):
 
-- `AppSandbox::pause_kvm_smp(&mut self) -> Result<PausedMachine>` stops and
-  revokes the source VM, returning one `PausedMachine`
-  (`application/vnd.hyperlight.paused-machine.config.v1+json`, format version 2)
-  carrying 4 KiB-sparse guest memory (`SparsePageBlob`), architectural,
-  `MSR_KVM_STEAL_TIME`, and split-irqchip state, frozen host continuations,
-  pending wake masks, and `GuestConfig` call state.
-- `SandboxBuilder::restore_paused_kvm_smp(self, paused)` consumes `paused` into
-  a new `AppSandbox`.
-- `AppSandbox::resume_paused_kvm_smp(&mut self, paused)` and
-  `AppSandbox::move_kvm_smp(&mut self)` replace the underlying KVM VM in place
-  while preserving the caller's `InterruptHandle`; `resume_paused_kvm_smp` also
-  recovers a sandbox cancelled by `InterruptHandle::kill()` by clearing
-  orphaned dead-timeline host state before checking destination quiescence.
+- `AppSandbox::pause_smp(&mut self) -> Result<PausedMachine>` stops and revokes
+  the source VM (releasing HVF's per-process `MAX_CPUS` reservation immediately
+  even while the revoked `AppSandbox` remains in scope), returning one
+  `PausedMachine` (`application/vnd.hyperlight.paused-machine.config.v1+json`,
+  format version 3) carrying 4 KiB-sparse guest memory (`SparsePageBlob`),
+  backend-tagged architectural and interrupt-controller state (`KvmX86_64`
+  split-irqchip + `MSR_KVM_STEAL_TIME`, `MshvX86_64` VP/LAPIC/Xsave/time-ref, or
+  `HvfAarch64` EL1/VFP/CNTV/SGI), frozen host continuations, pending wake masks,
+  and `GuestConfig` call state.
+- `SandboxBuilder::restore_paused_smp(self, paused)` consumes `paused` into a
+  new `AppSandbox`.
+- `AppSandbox::resume_paused_smp(&mut self, paused)` and
+  `AppSandbox::move_smp(&mut self)` replace the underlying VM in place while
+  preserving the caller's `InterruptHandle`; `resume_paused_smp` also recovers a
+  sandbox cancelled by `InterruptHandle::kill()` by clearing orphaned
+  dead-timeline host state before checking destination quiescence.
 
 Requirements and boundaries:
 
-- **Host backend:** Linux x86-64 KVM split-irqchip with `enable_apicv=N` and a
-  calibrated guest TSC (`CPUID.15H`, `0x40000010`, or `GetTscHz`).  Other
-  platforms (including Linux MSHV, Windows WHP, and macOS HVF) and APICv-enabled
-  hosts return `HyperlightError::NotSupported`.
-- **Approved guest profile:** CPL0 syscall guests require an approved
-  `StoppedMoveGuestProfile` (`SMP_CPL0_STOPPED_MOVE_PROFILE` by default,
-  overridable via `SandboxBuilder::stopped_move_profile` or
-  `AppSandbox::approve_stopped_move_profile`) whose assembly warm-entry path
-  flushes TLBs before dereferencing C or page-table state.
+- **Host backends:** Linux x86-64 KVM split-irqchip (`enable_apicv=N`,
+  calibrated guest TSC), Linux x86-64 `/dev/mshv` (`--features mshv`), and macOS
+  Apple Silicon HVF.  Cross-backend `PausedMachine` tokens fail preflight with
+  `HyperlightError::InvalidPausedMachine` before mutating destination state;
+  Windows WHP and APICv-enabled KVM hosts return
+  `HyperlightError::NotSupported`.
+- **Approved guest profile:** SMP guests require an approved
+  `StoppedMoveGuestProfile` (`SMP_CPL0_STOPPED_MOVE_PROFILE` on x86-64 and
+  `SMP_ARM64_STOPPED_MOVE_PROFILE` on arm64 by default, overridable via
+  `SandboxBuilder::stopped_move_profile` or
+  `AppSandbox::approve_stopped_move_profile`) whose warm-entry path preserves
+  TLB and register invariants across stopped-machine cuts.
 - **External-resource quiescence:** Capture and restore require
   `AppSandbox::is_external_resources_quiesced()` to hold: zero open `HostFs`
   file/directory handles or in-flight `fs_*` operations, zero open
