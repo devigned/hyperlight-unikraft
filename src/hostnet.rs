@@ -5428,37 +5428,31 @@ impl Net {
     }
 
     #[cfg(all(test, not(loom)))]
-    #[allow(dead_code)]
     pub(crate) fn test_open_udp(&self) -> i32 {
         self.socket(AF_INET, SOCK_DGRAM, 0).unwrap()
     }
 
     #[cfg(all(test, not(loom)))]
-    #[allow(dead_code)]
     pub(crate) fn test_close(&self, fd: i32) {
         self.close(fd).unwrap();
     }
 
     #[cfg(all(test, not(loom)))]
-    #[allow(dead_code)]
     pub(crate) fn test_op_guard(&self) -> SocketOpGuard {
         self.table.op_guard()
     }
 
     #[cfg(all(test, not(loom)))]
-    #[allow(dead_code)]
     pub(crate) fn test_arm_wait(self: &Arc<Self>) -> impl std::any::Any + use<> {
         self.try_arm_wait().expect("network wait must arm")
     }
 
     #[cfg(all(test, not(loom)))]
-    #[allow(dead_code)]
     pub(crate) fn test_open_socket_count(&self) -> usize {
         self.table.len()
     }
 
     #[cfg(all(test, not(loom)))]
-    #[allow(dead_code)]
     pub(crate) fn test_revoked_probe(&self, fd: i32) -> Option<impl Fn() -> bool + use<>> {
         let sock = self.table.get(fd).ok()?;
         Some(move || lock(&sock).revoked())
@@ -11076,5 +11070,834 @@ mod tests {
             net.close(fd2).unwrap();
             assert!(net.is_quiesced());
         });
+    }
+}
+
+#[cfg(all(test, loom))]
+mod loom_tests {
+    use super::*;
+
+    #[test]
+    fn loom_poll_seq_drops_stale_interest_updates() {
+        loom::model(|| {
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            let fd = net.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+            let sock = net.table.get(fd).unwrap();
+
+            let s_a = sock.clone();
+            let vcpu_a = loom::thread::spawn(move || {
+                let seq = {
+                    let mut guard = lock(&s_a);
+                    guard.poll_seq += 1;
+                    guard.poll_seq
+                };
+                // Simulate OS poll observing no data yet (`revents = 0`, would arm POLLIN).
+                loom::thread::yield_now();
+                let mut guard = lock(&s_a);
+                let cur = guard.poll_seq;
+                (
+                    seq,
+                    apply_poll_interests(&mut guard.interests, cur, seq, POLLIN, 0),
+                )
+            });
+
+            let s_b = sock.clone();
+            let vcpu_b = loom::thread::spawn(move || {
+                let seq = {
+                    let mut guard = lock(&s_b);
+                    guard.poll_seq += 1;
+                    guard.poll_seq
+                };
+                // Simulate OS poll observing ready data (`revents = POLLIN`, clears POLLIN).
+                let mut guard = lock(&s_b);
+                let cur = guard.poll_seq;
+                (
+                    seq,
+                    apply_poll_interests(&mut guard.interests, cur, seq, POLLIN, POLLIN),
+                )
+            });
+
+            let (seq_a, applied_a) = vcpu_a.join().unwrap();
+            let (seq_b, _applied_b) = vcpu_b.join().unwrap();
+            let final_interests = lock(&sock).interests;
+
+            if seq_b > seq_a {
+                assert!(
+                    !final_interests.contains(PollFlags::IN),
+                    "stale poll_seq={seq_a} overwrote newer poll_seq={seq_b}"
+                );
+            } else {
+                assert!(applied_a);
+            }
+            net.close(fd).unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_poll_seq_negative_control_catches_missing_sequence_guard() {
+        let caught = std::panic::catch_unwind(|| {
+            loom::model(|| {
+                let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+                let fd = net.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+                let sock = net.table.get(fd).unwrap();
+
+                let s_a = sock.clone();
+                let vcpu_a = loom::thread::spawn(move || {
+                    let seq = {
+                        let mut g = lock(&s_a);
+                        g.poll_seq += 1;
+                        g.poll_seq
+                    };
+                    loom::thread::yield_now();
+                    let mut g = lock(&s_a);
+                    // Negative control: pass `cur` as `probe_seq`, bypassing `poll_seq` check.
+                    let cur = g.poll_seq;
+                    let _ = apply_poll_interests(&mut g.interests, cur, cur, POLLIN, 0);
+                    seq
+                });
+
+                let s_b = sock.clone();
+                let vcpu_b = loom::thread::spawn(move || {
+                    let seq = {
+                        let mut g = lock(&s_b);
+                        g.poll_seq += 1;
+                        g.poll_seq
+                    };
+                    let mut g = lock(&s_b);
+                    let cur = g.poll_seq;
+                    let _ = apply_poll_interests(&mut g.interests, cur, seq, POLLIN, POLLIN);
+                    seq
+                });
+
+                let seq_a = vcpu_a.join().unwrap();
+                let seq_b = vcpu_b.join().unwrap();
+                if seq_b > seq_a {
+                    assert!(!lock(&sock).interests.contains(PollFlags::IN));
+                }
+            });
+        });
+        assert!(
+            caught.is_err(),
+            "negative control without poll_seq guard must be caught by Loom"
+        );
+    }
+
+    #[test]
+    fn loom_quiescence_and_epoch_revocation_exclude_inflight_and_stale_ops() {
+        loom::model(|| {
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            let fd = net.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+            let sock = net.table.get(fd).unwrap();
+            // Guest closes `fd` while a deferred policy check still holds `sock` + `op_guard`.
+            net.close(fd).unwrap();
+            let op = net.table.op_guard();
+
+            let n_worker = net.clone();
+            let worker = loom::thread::spawn(move || {
+                let _op = op;
+                let guard = lock(&sock);
+                let was_revoked = guard.revoked();
+                if !was_revoked {
+                    assert!(!n_worker.is_quiesced());
+                }
+                drop(guard);
+                was_revoked
+            });
+
+            let n_host = net.clone();
+            let host = loom::thread::spawn(move || {
+                let wait = n_host.try_arm_wait().unwrap();
+                assert!(!n_host.is_quiesced());
+                drop(wait);
+                n_host.reset();
+                n_host.is_quiesced()
+            });
+
+            let _was_revoked = worker.join().unwrap();
+            let host_saw_quiesced = host.join().unwrap();
+            if host_saw_quiesced {
+                assert_eq!(net.table.in_flight.load(Ordering::Acquire), 0);
+            }
+            assert!(net.is_quiesced());
+        });
+    }
+
+    #[test]
+    fn loom_turn_ticket_preserves_submission_order_under_cancellation() {
+        use std::task::{RawWaker, RawWakerVTable, Waker};
+
+        fn notify_waker(notify: &Arc<loom::sync::Notify>) -> Waker {
+            unsafe fn clone_raw(ptr: *const ()) -> RawWaker {
+                let arc = unsafe { Arc::from_raw(ptr.cast::<loom::sync::Notify>()) };
+                let cloned = arc.clone();
+                let _ = Arc::into_raw(arc);
+                RawWaker::new(Arc::into_raw(cloned).cast(), &VTABLE)
+            }
+            unsafe fn wake_raw(ptr: *const ()) {
+                let arc = unsafe { Arc::from_raw(ptr.cast::<loom::sync::Notify>()) };
+                arc.notify();
+            }
+            unsafe fn wake_by_ref_raw(ptr: *const ()) {
+                let arc = unsafe { Arc::from_raw(ptr.cast::<loom::sync::Notify>()) };
+                arc.notify();
+                let _ = Arc::into_raw(arc);
+            }
+            unsafe fn drop_raw(ptr: *const ()) {
+                let _ = unsafe { Arc::from_raw(ptr.cast::<loom::sync::Notify>()) };
+            }
+            static VTABLE: RawWakerVTable =
+                RawWakerVTable::new(clone_raw, wake_raw, wake_by_ref_raw, drop_raw);
+            let raw = RawWaker::new(Arc::into_raw(notify.clone()).cast(), &VTABLE);
+            unsafe { Waker::from_raw(raw) }
+        }
+
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            let fd = net.socket(AF_INET, SOCK_DGRAM, 0).unwrap();
+            let sock = net.table.get(fd).unwrap();
+            let turn = lock(&sock).turn.clone();
+            net.close(fd).unwrap();
+
+            let t0 = TurnTicket::new(turn.clone(), net.table.op_guard());
+            let t1_cancelled = TurnTicket::new(turn.clone(), net.table.op_guard());
+            let t2 = TurnTicket::new(turn.clone(), net.table.op_guard());
+            assert!(!net.is_quiesced());
+
+            let executed = loom::sync::Arc::new(loom::sync::Mutex::new(Vec::new()));
+            let notify = Arc::new(loom::sync::Notify::new());
+
+            let ex0 = executed.clone();
+            let h0 = loom::thread::spawn(move || {
+                assert!(t0.poll_ready(Waker::noop()).is_ready());
+                ex0.lock().unwrap().push(0u64);
+                drop(t0);
+            });
+
+            let h1 = loom::thread::spawn(move || {
+                drop(t1_cancelled);
+            });
+
+            let ex2 = executed.clone();
+            let n2 = notify.clone();
+            let h2 = loom::thread::spawn(move || {
+                let waker = notify_waker(&n2);
+                while t2.poll_ready(&waker).is_pending() {
+                    n2.wait();
+                }
+                ex2.lock().unwrap().push(2u64);
+                drop(t2);
+            });
+
+            h0.join().unwrap();
+            h1.join().unwrap();
+            h2.join().unwrap();
+
+            assert_eq!(*executed.lock().unwrap(), vec![0, 2]);
+            assert!(turn.idle());
+            assert!(net.is_quiesced());
+        });
+    }
+
+    #[test]
+    fn loom_accept_has_waitable_and_redirect_bind_never_deadlock() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let net = Arc::new(
+                Net::new(NetworkPolicy::AllowAll, Some(ListenPorts::all()))
+                    .with_listen_redirect(Some(IpAddr::V4(Ipv4Addr::LOCALHOST))),
+            );
+            let unspec = |port| SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
+            let srv = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+            net.bind(srv, unspec(18080)).unwrap();
+            net.listen(srv, 4).unwrap();
+            let (srv_handle, host_addr) = {
+                let sock = net.table.get(srv).unwrap();
+                let s = lock(&sock);
+                (
+                    std::sync::Arc::clone(&s.handle),
+                    SocketAddr::try_from(net::getsockname(&s.handle).unwrap()).unwrap(),
+                )
+            };
+            let raw_client = net::socket_with(
+                AddressFamily::INET,
+                SocketType::STREAM,
+                SocketFlags::empty(),
+                None,
+            )
+            .unwrap();
+            net::connect(&raw_client, &host_addr).unwrap();
+            assert_eq!(
+                rustix::event::poll(
+                    &mut [rustix::event::PollFd::new(&srv_handle, PollFlags::IN)],
+                    Some(&rustix::event::Timespec {
+                        tv_sec: 1,
+                        tv_nsec: 0,
+                    }),
+                )
+                .unwrap(),
+                1
+            );
+            drop(srv_handle);
+            let cand = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+            let ephem = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+
+            let n_accept = net.clone();
+            let t_accept = loom::thread::spawn(move || {
+                let (conn_fd, peer) = n_accept.accept(srv).unwrap();
+                assert!(peer.is_some());
+                conn_fd
+            });
+
+            let n_probe = net.clone();
+            let t_probe = loom::thread::spawn(move || {
+                let _ = n_probe.has_waitable();
+                assert_eq!(n_probe.bind(cand, unspec(18080)), Err(errno::EADDRINUSE));
+                n_probe.bind(cand, unspec(18081)).unwrap();
+                n_probe.bind(ephem, unspec(0)).unwrap();
+                n_probe.listen(ephem, 4).unwrap();
+            });
+
+            let conn_fd = t_accept.join().unwrap();
+            t_probe.join().unwrap();
+            drop(raw_client);
+            net.close(conn_fd).unwrap();
+            net.close(ephem).unwrap();
+            net.close(cand).unwrap();
+            net.close(srv).unwrap();
+            assert!(net.is_quiesced());
+        });
+    }
+
+    #[test]
+    #[should_panic(expected = "deadlock")]
+    fn loom_ab_ba_deadlock_negative_control_is_caught() {
+        loom::model(|| {
+            let net =
+                std::mem::ManuallyDrop::new(Arc::new(Net::new(NetworkPolicy::AllowAll, None)));
+            let srv = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+
+            // Negative control: Thread A holds `Mutex<Socket>` and acquires `table.write()`,
+            // while Thread B holds `table.read()` and acquires `Mutex<Socket>`.
+            // `ManuallyDrop` avoids running Loom Arc/guard destructors during generator
+            // teardown after Loom detects the deadlock (`active_id == None`), while still
+            // releasing all resources cleanly on non-deadlocking schedules.
+            let n_a = std::mem::ManuallyDrop::new((*net).clone());
+            let t_a = loom::thread::spawn(move || {
+                let n_a = n_a;
+                let sock = std::mem::ManuallyDrop::new(n_a.table.get(srv).unwrap());
+                let sock_guard = std::mem::ManuallyDrop::new(lock(&sock));
+                loom::thread::yield_now();
+                let map_write = std::mem::ManuallyDrop::new(n_a.table.write());
+                drop(std::mem::ManuallyDrop::into_inner(map_write));
+                drop(std::mem::ManuallyDrop::into_inner(sock_guard));
+                drop(std::mem::ManuallyDrop::into_inner(sock));
+                drop(std::mem::ManuallyDrop::into_inner(n_a));
+            });
+
+            let n_b = std::mem::ManuallyDrop::new((*net).clone());
+            let t_b = loom::thread::spawn(move || {
+                let n_b = n_b;
+                let map_read = std::mem::ManuallyDrop::new(n_b.table.read());
+                loom::thread::yield_now();
+                for s in map_read.sockets.values() {
+                    let sock_guard = std::mem::ManuallyDrop::new(lock(s));
+                    drop(std::mem::ManuallyDrop::into_inner(sock_guard));
+                }
+                drop(std::mem::ManuallyDrop::into_inner(map_read));
+                drop(std::mem::ManuallyDrop::into_inner(n_b));
+            });
+
+            t_a.join().unwrap();
+            t_b.join().unwrap();
+            drop(std::mem::ManuallyDrop::into_inner(net));
+        });
+    }
+
+    // ── HostSockRing Loom concurrency models ─────────────────────────
+
+    const LOOM_HDR_WORDS: usize = 0x200 / 4;
+
+    struct LoomRingScratch {
+        base_gpa: u64,
+        hdr: Box<[loom::sync::atomic::AtomicU32]>,
+        payload: Box<[std::sync::atomic::AtomicU8]>,
+        reclaimed: loom::sync::atomic::AtomicBool,
+    }
+
+    struct LoomRingScratchView<'a> {
+        scratch: &'a LoomRingScratch,
+    }
+
+    impl LoomRingScratch {
+        fn new(base_gpa: u64) -> Arc<Self> {
+            let hdr: Vec<_> = (0..LOOM_HDR_WORDS)
+                .map(|_| loom::sync::atomic::AtomicU32::new(0))
+                .collect();
+            let payload: Vec<_> = (0..HOSTSOCK_RING_BYTES)
+                .map(|_| std::sync::atomic::AtomicU8::new(0))
+                .collect();
+            let s = Arc::new(Self {
+                base_gpa,
+                hdr: hdr.into_boxed_slice(),
+                payload: payload.into_boxed_slice(),
+                reclaimed: loom::sync::atomic::AtomicBool::new(false),
+            });
+            s.reset_header();
+            s
+        }
+
+        fn reset_header(&self) {
+            for w in &self.hdr {
+                w.store(0, Ordering::Relaxed);
+            }
+            self.hdr[OFF_MAGIC / 4].store(RING_MAGIC, Ordering::Release);
+            self.hdr[OFF_VERSION / 4].store(RING_VERSION, Ordering::Release);
+            self.hdr[OFF_RX_CAP / 4].store(RING_RX_CAP, Ordering::Release);
+            self.hdr[OFF_TX_CAP / 4].store(RING_TX_CAP, Ordering::Release);
+        }
+
+        fn check_live(&self) {
+            assert!(
+                !self.reclaimed.load(Ordering::SeqCst),
+                "host touched unbound/closed ring scratch after unbind/close returned"
+            );
+        }
+
+        fn hdr_load(&self, off: usize, ord: Ordering) -> u32 {
+            self.hdr[off / 4].load(ord)
+        }
+
+        fn hdr_store(&self, off: usize, val: u32, ord: Ordering) {
+            self.hdr[off / 4].store(val, ord);
+        }
+    }
+
+    impl RingScratchView for LoomRingScratchView<'_> {
+        fn load_u32(&self, rel_off: usize, ordering: Ordering) -> Res<u32> {
+            self.scratch.check_live();
+            Ok(self.scratch.hdr_load(rel_off, ordering))
+        }
+
+        fn store_u32(&self, rel_off: usize, val: u32, ordering: Ordering) -> Res<()> {
+            self.scratch.check_live();
+            self.scratch.hdr_store(rel_off, val, ordering);
+            Ok(())
+        }
+
+        fn swap_zero_u32(&self, rel_off: usize, ordering: Ordering) -> Res<u32> {
+            self.scratch.check_live();
+            Ok(self.scratch.hdr[rel_off / 4].swap(0, ordering))
+        }
+
+        fn load_i32(&self, rel_off: usize, ordering: Ordering) -> Res<i32> {
+            self.load_u32(rel_off, ordering).map(|v| v as i32)
+        }
+
+        fn store_i32(&self, rel_off: usize, val: i32, ordering: Ordering) -> Res<()> {
+            self.store_u32(rel_off, val as u32, ordering)
+        }
+
+        fn read_bytes(&self, rel_off: usize, dst: &mut [u8]) -> Res<()> {
+            self.scratch.check_live();
+            for (i, out) in dst.iter_mut().enumerate() {
+                *out = self.scratch.payload[rel_off + i].load(std::sync::atomic::Ordering::Acquire);
+            }
+            Ok(())
+        }
+
+        fn write_bytes(&self, rel_off: usize, src: &[u8]) -> Res<()> {
+            self.scratch.check_live();
+            for (i, &b) in src.iter().enumerate() {
+                self.scratch.payload[rel_off + i].store(b, std::sync::atomic::Ordering::Release);
+            }
+            Ok(())
+        }
+    }
+
+    impl UserScratchAccess for LoomRingScratch {
+        fn user_scratch_gpa_bounds(&self) -> Option<(u64, usize)> {
+            Some((self.base_gpa, HOSTSOCK_RING_BYTES))
+        }
+
+        fn with_user_scratch(
+            &self,
+            offset: usize,
+            len: usize,
+            f: &mut RingScratchCallback<'_>,
+        ) -> Res<bool> {
+            self.check_live();
+            assert_eq!(offset, 0);
+            assert_eq!(len, HOSTSOCK_RING_BYTES);
+            f(&LoomRingScratchView { scratch: self }).map(|()| true)
+        }
+    }
+
+    struct LoomMemIo {
+        rx_in: std::sync::Mutex<std::collections::VecDeque<u8>>,
+        tx_out: std::sync::Mutex<Vec<u8>>,
+        shut_wr_count: std::sync::atomic::AtomicUsize,
+    }
+
+    impl LoomMemIo {
+        fn new(initial_rx: &[u8]) -> std::sync::Arc<Self> {
+            std::sync::Arc::new(Self {
+                rx_in: std::sync::Mutex::new(initial_rx.iter().copied().collect()),
+                tx_out: std::sync::Mutex::new(Vec::new()),
+                shut_wr_count: std::sync::atomic::AtomicUsize::new(0),
+            })
+        }
+    }
+
+    impl TestStreamIo for LoomMemIo {
+        fn try_write(&self, buf: &[u8]) -> Res<usize> {
+            self.tx_out.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn try_read(&self, buf: &mut [u8]) -> Res<usize> {
+            let mut q = self.rx_in.lock().unwrap();
+            if q.is_empty() {
+                return Err(errno::EAGAIN);
+            }
+            let n = buf.len().min(q.len());
+            for slot in buf.iter_mut().take(n) {
+                *slot = q.pop_front().unwrap();
+            }
+            Ok(n)
+        }
+
+        fn shutdown_write(&self) -> Res<()> {
+            self.shut_wr_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn loom_stream_ring_rx_dekker_wakeup_never_lost() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let base_gpa = 0x1000_0000u64;
+            let scratch = LoomRingScratch::new(base_gpa);
+            let io = LoomMemIo::new(&[]);
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            net.set_user_scratch(Some(scratch.clone()));
+            let fd = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+            net.stream_ring_bind_inner(fd, base_gpa, HOSTSOCK_RING_BYTES as u32, Some(io.clone()))
+                .unwrap();
+
+            // Enqueue incoming bytes after bind so RX starts empty (`rx_tail == 0`).
+            io.rx_in.lock().unwrap().extend(*b"OK");
+
+            let scratch_guest = scratch.clone();
+            let guest = loom::thread::spawn(move || {
+                let tail0 = scratch_guest.hdr_load(OFF_RX_TAIL, Ordering::Acquire);
+                if tail0 != 0 {
+                    return false; // saw data immediately, did not sleep
+                }
+                scratch_guest.hdr_store(OFF_GUEST_RX_NEED_WAKE, 1, Ordering::SeqCst);
+                sync_prim::fence(Ordering::SeqCst);
+                let tail1 = scratch_guest.hdr_load(OFF_RX_TAIL, Ordering::SeqCst);
+                if tail1 != 0 {
+                    scratch_guest.hdr_store(OFF_GUEST_RX_NEED_WAKE, 0, Ordering::Relaxed);
+                    false // Dekker re-check caught the arrival, did not sleep!
+                } else {
+                    true // Guest decided to park and relies on host `0xf4` wakeup!
+                }
+            });
+
+            let net_host = net.clone();
+            let host = loom::thread::spawn(move || net_host.pump_rings_once().unwrap());
+
+            let guest_parked = guest.join().unwrap();
+            let host_signaled = host.join().unwrap();
+            if guest_parked {
+                let ep = net.pending_ring_irq_epoch();
+                assert!(
+                    host_signaled && ep.is_some(),
+                    "guest parked on empty rx_buf, so host MUST signal 0xf4"
+                );
+                net.ack_ring_irq(ep.unwrap());
+            }
+            assert_eq!(scratch.hdr_load(OFF_RX_TAIL, Ordering::Acquire), 2);
+            net.close(fd).unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_stream_ring_tx_dekker_doorbell_never_strands_bytes() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let base_gpa = 0x2000_0000u64;
+            let scratch = LoomRingScratch::new(base_gpa);
+            let io = LoomMemIo::new(&[]);
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            net.set_user_scratch(Some(scratch.clone()));
+            let fd = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+            net.stream_ring_bind_inner(fd, base_gpa, HOSTSOCK_RING_BYTES as u32, Some(io.clone()))
+                .unwrap();
+
+            // Seed chunk 1 (`b"A"`) so host TX pump enters active drain -> Dekker park.
+            scratch.payload[OFF_TX_BUF].store(b'A', std::sync::atomic::Ordering::Release);
+            scratch.hdr_store(OFF_TX_TAIL, 1, Ordering::SeqCst);
+
+            let net_host = net.clone();
+            let host = loom::thread::spawn(move || {
+                net_host.pump_rings_once().unwrap();
+            });
+
+            let net_guest = net.clone();
+            let scratch_guest = scratch.clone();
+            let guest = loom::thread::spawn(move || {
+                // Concurrently publish chunk 2 (`b"B"`) and check `host_tx_active`!
+                scratch_guest.payload[OFF_TX_BUF + 1]
+                    .store(b'B', std::sync::atomic::Ordering::Release);
+                scratch_guest.hdr_store(OFF_TX_TAIL, 2, Ordering::SeqCst);
+                sync_prim::fence(Ordering::SeqCst);
+                if scratch_guest.hdr_load(OFF_HOST_TX_ACTIVE, Ordering::SeqCst) == 0 {
+                    net_guest.stream_kick(fd).unwrap();
+                }
+            });
+
+            host.join().unwrap();
+            guest.join().unwrap();
+
+            assert_eq!(scratch.hdr_load(OFF_TX_HEAD, Ordering::Acquire), 2);
+            assert_eq!(scratch.hdr_load(OFF_HOST_TX_ACTIVE, Ordering::Acquire), 0);
+            assert_eq!(&*io.tx_out.lock().unwrap(), b"AB");
+            net.close(fd).unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_stream_ring_full_rx_host_rx_parked_dekker_rearm() {
+        let mut builder = loom::model::Builder::new();
+        builder.preemption_bound = Some(2);
+        builder.check(|| {
+            let base_gpa = 0x3000_0000u64;
+            let scratch = LoomRingScratch::new(base_gpa);
+            // Start with `rx_buf` 100% full (`rx_head = 0, rx_tail = 32768`).
+            scratch.hdr_store(OFF_RX_HEAD, 0, Ordering::Release);
+            scratch.hdr_store(OFF_RX_TAIL, RING_RX_CAP, Ordering::Release);
+
+            let io = LoomMemIo::new(&[]);
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            net.set_user_scratch(Some(scratch.clone()));
+            let fd = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+            net.stream_ring_bind_inner(fd, base_gpa, HOSTSOCK_RING_BYTES as u32, Some(io.clone()))
+                .unwrap();
+
+            // Extra byte arrives in OS socket while `rx_buf` is full (`32768`).
+            io.rx_in.lock().unwrap().push_back(b'Z');
+
+            let net_host = net.clone();
+            let host = loom::thread::spawn(move || {
+                net_host.pump_rings_once().unwrap();
+            });
+
+            let net_guest = net.clone();
+            let scratch_guest = scratch.clone();
+            let guest = loom::thread::spawn(move || {
+                // Guest drains 16 bytes from full `rx_buf` and checks `host_rx_parked` (`0x090`).
+                scratch_guest.hdr_store(OFF_RX_HEAD, 16, Ordering::SeqCst);
+                sync_prim::fence(Ordering::SeqCst);
+                if scratch_guest.hdr_load(OFF_HOST_RX_PARKED, Ordering::SeqCst) != 0 {
+                    net_guest.stream_kick(fd).unwrap();
+                }
+            });
+
+            host.join().unwrap();
+            guest.join().unwrap();
+
+            assert_eq!(
+                scratch.hdr_load(OFF_RX_TAIL, Ordering::Acquire),
+                RING_RX_CAP + 1,
+                "full-window Dekker re-arm must never strand unread OS TCP bytes"
+            );
+            assert_eq!(scratch.hdr_load(OFF_HOST_RX_PARKED, Ordering::Acquire), 0);
+            net.close(fd).unwrap();
+        });
+    }
+
+    #[test]
+    fn loom_stream_ring_unbind_and_close_never_touch_unbound_scratch() {
+        for use_close in [false, true] {
+            let mut builder = loom::model::Builder::new();
+            builder.preemption_bound = Some(2);
+            builder.check(move || {
+                let base_gpa = 0x4000_0000u64;
+                let scratch = LoomRingScratch::new(base_gpa);
+                let io = LoomMemIo::new(b"inbound");
+                let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+                net.set_user_scratch(Some(scratch.clone()));
+                let fd1 = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+                let fd2 = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+                net.stream_ring_bind_inner(
+                    fd1,
+                    base_gpa,
+                    HOSTSOCK_RING_BYTES as u32,
+                    Some(io.clone()),
+                )
+                .unwrap();
+                scratch.payload[OFF_TX_BUF].store(b'Q', std::sync::atomic::Ordering::Release);
+                scratch.hdr_store(OFF_TX_TAIL, 1, Ordering::SeqCst);
+
+                let net_reactor = net.clone();
+                let reactor = loom::thread::spawn(move || {
+                    let _ = net_reactor.pump_rings_once();
+                });
+
+                let net_guest = net.clone();
+                let scratch_guest = scratch.clone();
+                let guest = loom::thread::spawn(move || {
+                    if use_close {
+                        net_guest.close(fd1).unwrap();
+                    } else {
+                        net_guest.stream_ring_unbind(fd1).unwrap();
+                    }
+                    // Immediately mark frames reclaimed the instant unbind/close returns!
+                    scratch_guest.reclaimed.store(true, Ordering::SeqCst);
+                });
+
+                reactor.join().unwrap();
+                guest.join().unwrap();
+
+                assert_eq!(
+                    &*io.tx_out.lock().unwrap(),
+                    b"Q",
+                    "committed tx_buf byte must flush before unbind/close detaches ring"
+                );
+                // Reallocate the exact same `[0, 69_632)` pages to `fd2` and verify clean rebind.
+                scratch.reclaimed.store(false, Ordering::SeqCst);
+                scratch.reset_header();
+                net.stream_ring_bind_inner(
+                    fd2,
+                    base_gpa,
+                    HOSTSOCK_RING_BYTES as u32,
+                    Some(LoomMemIo::new(&[])),
+                )
+                .unwrap();
+                if !use_close {
+                    net.close(fd1).unwrap();
+                }
+                net.close(fd2).unwrap();
+                assert!(net.is_quiesced());
+            });
+        }
+    }
+
+    #[test]
+    fn loom_stream_ring_irq_epoch_preserves_concurrent_kick_wakeup() {
+        loom::model(|| {
+            let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+            // Reactor observed epoch 1 (`ep1 == 1`) and delivered `signal_pv_irq(0, 0xf4)`.
+            let ep1 = net.record_ring_wakeup();
+            assert_eq!(ep1, 1);
+
+            let net_reactor = net.clone();
+            let reactor = loom::thread::spawn(move || {
+                // Before or during `ack_ring_irq(1)`, peer vCPU may trigger epoch 2.
+                net_reactor.ack_ring_irq(ep1);
+                net_reactor.pending_ring_irq_epoch()
+            });
+
+            let net_vcpu1 = net.clone();
+            let vcpu1 = loom::thread::spawn(move || net_vcpu1.record_ring_wakeup());
+
+            let reactor_next = reactor.join().unwrap();
+            let ep2 = vcpu1.join().unwrap();
+            assert_eq!(ep2, 2);
+
+            // Regardless of interleaving, epoch 2 is NEVER wiped by `ack_ring_irq(1)`!
+            assert_eq!(net.pending_ring_irq_epoch(), Some(2));
+            if let Some(seen) = reactor_next {
+                assert_eq!(seen, 2);
+            }
+            net.ack_ring_irq(ep2);
+            assert_eq!(net.pending_ring_irq_epoch(), None);
+        });
+    }
+
+    #[test]
+    fn loom_stream_ring_hot_cooldown_dekker_never_strands_tx_or_shutdown() {
+        for test_shutdown in [false, true] {
+            let mut builder = loom::model::Builder::new();
+            builder.preemption_bound = Some(2);
+            builder.check(move || {
+                let base_gpa = 0x5000_0000u64;
+                let scratch = LoomRingScratch::new(base_gpa);
+                let io = LoomMemIo::new(&[]);
+                let net = Arc::new(Net::new(NetworkPolicy::AllowAll, None));
+                net.set_user_scratch(Some(scratch.clone()));
+                let fd = net.socket(AF_INET, SOCK_STREAM, 0).unwrap();
+                net.stream_ring_bind_inner(
+                    fd,
+                    base_gpa,
+                    HOSTSOCK_RING_BYTES as u32,
+                    Some(io.clone()),
+                )
+                .unwrap();
+
+                // Arm hot-poll retention (`OFF_HOST_TX_ACTIVE == 1` with `queued == 0`):
+                net.set_reactor_step_active(true);
+                scratch.payload[OFF_TX_BUF].store(b'1', std::sync::atomic::Ordering::Release);
+                scratch.hdr_store(OFF_TX_TAIL, 1, Ordering::SeqCst);
+                net.stream_kick(fd).unwrap();
+                assert_eq!(scratch.hdr_load(OFF_TX_HEAD, Ordering::Acquire), 1);
+                assert_eq!(scratch.hdr_load(OFF_HOST_TX_ACTIVE, Ordering::Acquire), 1);
+
+                // Trigger `1 -> 0` `SeqCst` cool-down while guest concurrently
+                // publishes either `OFF_TX_TAIL` or `OFF_TX_SHUTDOWN`!
+                net.set_reactor_step_active(false);
+
+                let net_host = net.clone();
+                let host = loom::thread::spawn(move || {
+                    net_host.pump_rings_once().unwrap();
+                });
+
+                let net_guest = net.clone();
+                let scratch_guest = scratch.clone();
+                let guest = loom::thread::spawn(move || {
+                    if test_shutdown {
+                        scratch_guest.hdr_store(OFF_TX_SHUTDOWN, 1, Ordering::SeqCst);
+                    } else {
+                        scratch_guest.payload[OFF_TX_BUF + 1]
+                            .store(b'2', std::sync::atomic::Ordering::Release);
+                        scratch_guest.hdr_store(OFF_TX_TAIL, 2, Ordering::SeqCst);
+                    }
+                    sync_prim::fence(Ordering::SeqCst);
+                    if scratch_guest.hdr_load(OFF_HOST_TX_ACTIVE, Ordering::SeqCst) == 0 {
+                        net_guest.stream_kick(fd).unwrap();
+                    }
+                });
+
+                host.join().unwrap();
+                guest.join().unwrap();
+
+                assert_eq!(scratch.hdr_load(OFF_HOST_TX_ACTIVE, Ordering::Acquire), 0);
+                if test_shutdown {
+                    assert_eq!(
+                        io.shut_wr_count.load(std::sync::atomic::Ordering::Acquire),
+                        1,
+                        "hot-poll cool-down must never drop a raced OFF_TX_SHUTDOWN"
+                    );
+                } else {
+                    assert_eq!(scratch.hdr_load(OFF_TX_HEAD, Ordering::Acquire), 2);
+                    assert_eq!(&*io.tx_out.lock().unwrap(), b"12");
+                }
+                net.stream_ring_unbind(fd).unwrap();
+                assert!(
+                    !lock(&net.table.get(fd).unwrap()).abandoned_ring_stream,
+                    "drained ring after cool-down must never mark abandoned_ring_stream"
+                );
+                net.close(fd).unwrap();
+                assert!(net.is_quiesced());
+            });
+        }
     }
 }

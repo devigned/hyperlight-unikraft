@@ -105,6 +105,9 @@ fn embed_smp_guest_elf(is_arm64: bool) {
 }
 
 fn main() {
+    if std::env::var_os("CARGO_CFG_HLUK_LOOM").is_some() {
+        println!("cargo:rustc-cfg=loom");
+    }
     if std::env::var_os("CARGO_FEATURE_SMP_EMBEDDED_GUEST").is_some() {
         let os = std::env::var("CARGO_CFG_TARGET_OS");
         let arch = std::env::var("CARGO_CFG_TARGET_ARCH");

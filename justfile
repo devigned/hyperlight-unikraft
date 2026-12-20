@@ -1019,6 +1019,19 @@ build-test-bins:
 test *args:
     cargo test --all-targets --manifest-path "{{root_dir}}/Cargo.toml" {{args}}
 
+# Run the Loom permutation model-checking suite across async_calls, hostfs,
+# hostnet, and step cancellation invariants.
+[unix]
+test-loom *args:
+    RUSTFLAGS='--cfg hluk_loom -D warnings' cargo test --release --locked --lib --features smp --manifest-path "{{root_dir}}/Cargo.toml" -- --test-threads=1 {{args}}
+
+[windows]
+test-loom *args:
+    #!pwsh
+    $env:RUSTFLAGS = '--cfg hluk_loom -D warnings'
+    cargo test --release --locked --lib --features smp --manifest-path "{{root_dir}}/Cargo.toml" -- --test-threads=1 {{args}}
+    exit $LASTEXITCODE
+
 # On Windows, Hyperlight pre-spawns 512 helper processes per test binary
 # unless told otherwise; the suite needs a few at a time, so give it a
 # small, lazily-spawned pool sized for the thread count.

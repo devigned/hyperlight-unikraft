@@ -17,7 +17,7 @@ use std::time::Instant;
 #[derive(Default)]
 pub(crate) struct DeadlineTimer {
     runtime: Option<tokio::runtime::Id>,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(loom)))]
     native: Option<native::TimerFd>,
     fallback: Option<Pin<Box<tokio::time::Sleep>>>,
 }
@@ -36,7 +36,7 @@ impl DeadlineTimer {
             self.clear();
             self.runtime = runtime;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(all(target_os = "linux", not(loom)))]
         if self.fallback.is_none() {
             let result = match &mut self.native {
                 Some(timer) => timer.poll_until(deadline, cx),
@@ -74,16 +74,15 @@ impl DeadlineTimer {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(all(target_os = "linux", not(loom)))]
 mod native {
-    use std::os::fd::OwnedFd;
-    use std::task::{Context, Poll, ready};
-    use std::time::Instant;
-
     use rustix::time::{
         Itimerspec, TimerfdClockId, TimerfdFlags, TimerfdTimerFlags, timerfd_create,
         timerfd_settime,
     };
+    use std::os::fd::OwnedFd;
+    use std::task::{Context, Poll, ready};
+    use std::time::Instant;
     use tokio::io::{Interest, unix::AsyncFd};
 
     pub(super) struct TimerFd {
@@ -151,7 +150,7 @@ mod native {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use futures::{FutureExt, future::poll_fn};
@@ -206,7 +205,7 @@ mod tests {
         assert!(Instant::now() >= later);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(all(target_os = "linux", not(loom)))]
     #[tokio::test]
     async fn native_timer_completes_without_the_fallback() {
         let mut timer = DeadlineTimer::default();

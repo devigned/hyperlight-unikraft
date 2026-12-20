@@ -43,13 +43,15 @@ cpio = ["dep:tar"]
 # through; not a stable API.
 fuzzing = []
 # Multi-vCPU execution (`SandboxBuilder::vcpus`, `--cpus`, concurrent `fs_*`
-# and `net_*` handlers, and stopped-machine live move) on Linux x86-64 (KVM
-# and `--features mshv`), Windows x86-64 WHP, and macOS Apple Silicon HVF.
+# and `net_*` handlers, and Linux x86-64 KVM stopped-machine live move) on
+# Linux x86-64 (KVM and `--features mshv`), Windows x86-64 WHP, and macOS
+# Apple Silicon HVF.
 smp = []
 # `hluk run --smp-cpl0` / `--smp-elf`: embeds the pinned SMP guest ELF
 # (`HLUK_SMP_CPL0_ELF` on Linux/Windows x86-64; `HLUK_SMP_ARM64_ELF` or
-# `HLUK_SMP_CPL0_ELF` on macOS Apple Silicon, or `kernel/.build/elfloader_hyperlight-smp-<arch>`),
-# verified by SHA-256 and size in `build.rs` (see `docs/smp.md`).
+# `HLUK_SMP_CPL0_ELF` on macOS Apple Silicon), verified by SHA-256 and size in
+# `build.rs` (see `docs/smp.md`).  Off in default builds; `smp` alone requires
+# no external build input.
 smp-embedded-guest = ["smp"]
 # ELF64 `ET_CORE` guest crash dumps (`SandboxBuilder::guest_core_dump`,
 # `AppSandbox::generate_crashdump`, `AppSandbox::generate_crashdump_to_dir`,
@@ -125,6 +127,10 @@ hyperlight-host = { git = "https://github.com/devigned/hyperlight.git", rev = "b
 # Private working set for the bench RSS line (already in the tree via clap).
 windows-sys = { version = "0.61", features = ["Win32_System_ProcessStatus", "Win32_System_Threading"] }
 
+[target.'cfg(any(loom, hluk_loom))'.dependencies]
+loom = "0.7"
+tokio = { version = "1", features = ["sync"] }
+
 [dev-dependencies]
 sha2 = "0.11"
 tempfile = "3"
@@ -132,3 +138,5 @@ tempfile = "3"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 # The Postcard codec tests' external byte chunks.
 bytes = "1"
+loom = "0.7"
+proptest = "1.11"

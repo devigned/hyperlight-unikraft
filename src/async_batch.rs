@@ -292,7 +292,7 @@ pub(crate) fn submit(
     Ok(ids)
 }
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use super::*;
     use std::sync::Mutex;
@@ -655,6 +655,204 @@ mod tests {
                 )
                 .is_err()
             );
+        }
+    }
+
+    // ── Untrusted HaltReport & AsyncHostCallBatch wire-decoder proofs ────
+
+    fn encode_halt_report(
+        version: u32,
+        ns: u64,
+        flags: i32,
+        status: i32,
+        result: &[u8],
+        batch_bytes: &[u8],
+        ids: &[u64],
+    ) -> Vec<u8> {
+        let mut out = Vec::with_capacity(32 + result.len() + batch_bytes.len() + ids.len() * 8);
+        out.extend_from_slice(&version.to_le_bytes());
+        out.extend_from_slice(&ns.to_le_bytes());
+        out.extend_from_slice(&flags.to_le_bytes());
+        out.extend_from_slice(&status.to_le_bytes());
+        out.extend_from_slice(&(result.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(batch_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(ids.len() as u32).to_le_bytes());
+        out.extend_from_slice(result);
+        out.extend_from_slice(batch_bytes);
+        for id in ids {
+            out.extend_from_slice(&id.to_le_bytes());
+        }
+        out
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn proptest_halt_report_decode_never_panics_and_enforces_invariants(
+            raw in proptest::collection::vec(proptest::num::u8::ANY, 0..512),
+            version in proptest::prop_oneof![proptest::strategy::Just(1u32), proptest::num::u32::ANY],
+            ns in proptest::num::u64::ANY,
+            flags in proptest::prop_oneof![
+                proptest::strategy::Just(0i32),
+                proptest::strategy::Just(crate::YIELD_CALL_STARTED),
+                proptest::strategy::Just(crate::YIELD_CALL_DONE),
+                proptest::num::i32::ANY,
+            ],
+            status in proptest::num::i32::ANY,
+            rlen in proptest::prop_oneof![0u32..64, proptest::num::u32::ANY],
+            blen in proptest::prop_oneof![0u32..64, proptest::num::u32::ANY],
+            cnt in proptest::prop_oneof![0u32..70, proptest::num::u32::ANY],
+        ) {
+            for candidate in [
+                raw.clone(),
+                {
+                    let mut hdr = Vec::with_capacity(32 + raw.len());
+                    hdr.extend_from_slice(&version.to_le_bytes());
+                    hdr.extend_from_slice(&ns.to_le_bytes());
+                    hdr.extend_from_slice(&flags.to_le_bytes());
+                    hdr.extend_from_slice(&status.to_le_bytes());
+                    hdr.extend_from_slice(&rlen.to_le_bytes());
+                    hdr.extend_from_slice(&blen.to_le_bytes());
+                    hdr.extend_from_slice(&cnt.to_le_bytes());
+                    hdr.extend_from_slice(&raw);
+                    hdr
+                },
+            ] {
+                if let Ok(rep) = HaltReport::decode(&candidate) {
+                    proptest::prop_assert!(candidate.len() <= crate::HOST_CALL_MAX);
+                    proptest::prop_assert!(
+                        rep.flags == 0
+                            || rep.flags == crate::YIELD_CALL_STARTED
+                            || rep.flags == crate::YIELD_CALL_DONE
+                    );
+                    if rep.flags != crate::YIELD_CALL_DONE {
+                        proptest::prop_assert!(rep.result.is_empty());
+                        proptest::prop_assert_eq!(rep.status, 0);
+                    }
+                    if rep.batch.is_empty() {
+                        proptest::prop_assert!(rep.ids.is_empty());
+                    } else {
+                        proptest::prop_assert!(rep.batch.len() >= 12);
+                        let sub_cnt =
+                            u32::from_le_bytes(rep.batch[4..8].try_into().unwrap()) as usize;
+                        proptest::prop_assert_eq!(sub_cnt, rep.ids.len());
+                    }
+                    proptest::prop_assert!(rep.ids.len() <= MAX_COUNT);
+                    proptest::prop_assert_eq!(
+                        32 + rep.result.len() + rep.batch.len() + rep.ids.len() * 8,
+                        candidate.len()
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn proptest_valid_halt_reports_round_trip(
+            ns in proptest::num::u64::ANY,
+            flag_idx in 0usize..3,
+            status in proptest::num::i32::ANY,
+            result in proptest::collection::vec(proptest::num::u8::ANY, 0..64),
+            sub_count in 0usize..8,
+        ) {
+            let flags = [0, crate::YIELD_CALL_STARTED, crate::YIELD_CALL_DONE][flag_idx];
+            let eff_status = if flags == crate::YIELD_CALL_DONE { status } else { 0 };
+            let eff_result: &[u8] = if flags == crate::YIELD_CALL_DONE { &result } else { &[] };
+            let records: Vec<Vec<u8>> = (0..sub_count)
+                .map(|_| record("net_wait_async"))
+                .collect();
+            let batch_bytes = if sub_count == 0 {
+                Vec::new()
+            } else {
+                batch(records, &[])
+            };
+            let ids: Vec<u64> = (0..sub_count)
+                .map(|i| async_calls::GUEST_ID_BIT + 1 + i as u64)
+                .collect();
+
+            let encoded = encode_halt_report(1, ns, flags, eff_status, eff_result, &batch_bytes, &ids);
+            let decoded = HaltReport::decode(&encoded).unwrap();
+            proptest::prop_assert_eq!(decoded.ns, ns);
+            proptest::prop_assert_eq!(decoded.flags, flags);
+            proptest::prop_assert_eq!(decoded.status, eff_status);
+            proptest::prop_assert_eq!(decoded.result, eff_result);
+            proptest::prop_assert_eq!(decoded.batch, batch_bytes.as_slice());
+            proptest::prop_assert_eq!(decoded.ids, ids);
+        }
+
+        #[test]
+        fn proptest_submit_is_all_or_nothing_on_invalid_batches(
+            raw in proptest::collection::vec(proptest::num::u8::ANY, 0..256),
+            dup_cancel in 1u64..8,
+        ) {
+            let table = HostFunctionTable::default();
+            let net = Arc::new(hostnet::Net::disabled());
+            let fs = hostfs::BatchFunctions::new();
+            let console = Arc::new(crate::Console::default());
+            let profile = crate::profile::Profile::new();
+            let inbox = Arc::new(Mutex::new(async_calls::Inbox::default()));
+            inbox.lock().unwrap().negotiated = true;
+            let pre_id = inbox
+                .lock()
+                .unwrap()
+                .submit_reply(std::future::pending())
+                .unwrap();
+
+            // Duplicate or zero cancellation IDs must fail before cancelling `pre_id`.
+            let bad_dup = batch(vec![record("net_wait_async")], &[pre_id, dup_cancel, pre_id]);
+            let bad_zero = batch(vec![record("net_wait_async")], &[pre_id, 0]);
+            for candidate in [&raw[..], &bad_dup[..], &bad_zero[..]] {
+                if submit(
+                    candidate,
+                    &table,
+                    &net,
+                    &inbox,
+                    &fs,
+                    &console,
+                    &profile,
+                    false,
+                )
+                .is_err()
+                {
+                    proptest::prop_assert!(inbox.lock().unwrap().is_pending());
+                }
+            }
+        }
+    }
+
+    #[cfg(kani)]
+    mod kani_proofs {
+        use super::*;
+
+        #[kani::proof]
+        #[kani::unwind(9)]
+        fn kani_halt_report_decode_bounded_slice() {
+            let buf: [u8; 64] = kani::any();
+            let len: usize = kani::any();
+            kani::assume(len <= buf.len());
+            let slice = &buf[..len];
+            if let Ok(rep) = HaltReport::decode(slice) {
+                assert!(
+                    rep.flags == 0
+                        || rep.flags == crate::YIELD_CALL_STARTED
+                        || rep.flags == crate::YIELD_CALL_DONE
+                );
+                assert_eq!(
+                    32 + rep.result.len() + rep.batch.len() + rep.ids.len() * 8,
+                    len
+                );
+            }
+        }
+
+        #[kani::proof]
+        fn kani_external_value_source_partition() {
+            let buf: [u8; 16] = kani::any();
+            let a: usize = kani::any();
+            let b: usize = kani::any();
+            let mut ext = External(&buf);
+            if let (Ok(va), Ok(vb)) = (ext.take_bytes(a), ext.take_bytes(b)) {
+                if ext.finish().is_ok() {
+                    assert_eq!(va.len() + vb.len(), buf.len());
+                }
+            }
         }
     }
 }

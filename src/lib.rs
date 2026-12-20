@@ -8068,4 +8068,682 @@ mod tests {
         assert!(existing.has_driver());
         assert!(existing.async_inbox.lock().unwrap().negotiated);
     }
+
+    // ── Exhaustive finite-state quiescence & PausedMachine refinement ────
+
+    #[test]
+    fn exhaustive_quiescence_and_paused_move_state_machine_with_negative_controls() {
+        use std::collections::{HashMap, HashSet, VecDeque};
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        enum Timeline {
+            Live,
+            Paused,
+            Killed,
+        }
+
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+        struct ModelState {
+            open_files: u8,
+            open_dirs: u8,
+            sync_fs: u8,
+            blocking_workers: u8,
+            aborted_blocking: u8,
+            open_socks: u8,
+            net_ops: u8,
+            net_wait: bool,
+            inbox: u8,
+            timeline: Timeline,
+            call_result: bool,
+        }
+
+        #[derive(Clone, Copy, Debug)]
+        enum ModelOp {
+            OpenFile,
+            CloseFile,
+            OpenDir,
+            CloseDir,
+            StartSyncFs,
+            EndSyncFs,
+            StartBlockingFs,
+            AbortBlockingFsFuture,
+            ExitBlockingWorker,
+            OpenSock,
+            CloseSock,
+            StartNetOp,
+            EndNetOp,
+            ArmNetWait,
+            DropNetWait,
+            SubmitInbox,
+            CancelInbox,
+            ProduceResult,
+            KillSandbox,
+            PauseOrMove,
+            ResumePaused,
+        }
+
+        #[derive(Clone, Copy)]
+        struct ModelRules {
+            /// Buggy control A: treat aborting a `spawn_blocking` future as
+            /// retiring its still-running OS worker thread immediately.
+            ignore_aborted_blocking: bool,
+            /// Buggy control B: clear live handles when `dead_timeline == false`.
+            clear_live_on_resume: bool,
+        }
+
+        impl ModelState {
+            fn fs_in_flight(self, rules: ModelRules) -> u8 {
+                self.sync_fs
+                    + self.blocking_workers
+                    + if rules.ignore_aborted_blocking {
+                        0
+                    } else {
+                        self.aborted_blocking
+                    }
+            }
+
+            fn guard_quiesced(self, rules: ModelRules) -> bool {
+                self.open_files == 0
+                    && self.open_dirs == 0
+                    && self.fs_in_flight(rules) == 0
+                    && self.open_socks == 0
+                    && self.net_ops == 0
+                    && !self.net_wait
+                    && self.inbox == 0
+            }
+
+            /// Ground-truth safety oracle: no OS thread, descriptor, socket,
+            /// waiter, or async call from the old timeline is active.
+            fn truly_quiesced(self) -> bool {
+                self.open_files == 0
+                    && self.open_dirs == 0
+                    && self.sync_fs == 0
+                    && self.blocking_workers == 0
+                    && self.aborted_blocking == 0
+                    && self.open_socks == 0
+                    && self.net_ops == 0
+                    && !self.net_wait
+                    && self.inbox == 0
+            }
+        }
+
+        fn transitions(
+            s: ModelState,
+            bound: u8,
+            rules: ModelRules,
+        ) -> Result<Vec<(ModelOp, ModelState)>, &'static str> {
+            let mut nexts = Vec::with_capacity(22);
+
+            if s.timeline == Timeline::Live {
+                if s.open_files < bound {
+                    nexts.push((
+                        ModelOp::OpenFile,
+                        ModelState {
+                            open_files: s.open_files + 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.open_files > 0 {
+                    nexts.push((
+                        ModelOp::CloseFile,
+                        ModelState {
+                            open_files: s.open_files - 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.open_dirs < bound {
+                    nexts.push((
+                        ModelOp::OpenDir,
+                        ModelState {
+                            open_dirs: s.open_dirs + 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.open_dirs > 0 {
+                    nexts.push((
+                        ModelOp::CloseDir,
+                        ModelState {
+                            open_dirs: s.open_dirs - 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.sync_fs < bound {
+                    nexts.push((
+                        ModelOp::StartSyncFs,
+                        ModelState {
+                            sync_fs: s.sync_fs + 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.sync_fs > 0 {
+                    nexts.push((
+                        ModelOp::EndSyncFs,
+                        ModelState {
+                            sync_fs: s.sync_fs - 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.blocking_workers + s.aborted_blocking < bound && s.inbox < bound {
+                    nexts.push((
+                        ModelOp::StartBlockingFs,
+                        ModelState {
+                            blocking_workers: s.blocking_workers + 1,
+                            inbox: s.inbox + 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.blocking_workers > 0 && s.inbox > 0 {
+                    nexts.push((
+                        ModelOp::AbortBlockingFsFuture,
+                        ModelState {
+                            blocking_workers: s.blocking_workers - 1,
+                            aborted_blocking: s.aborted_blocking + 1,
+                            inbox: s.inbox - 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.open_socks < bound {
+                    nexts.push((
+                        ModelOp::OpenSock,
+                        ModelState {
+                            open_socks: s.open_socks + 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.open_socks > 0 && !s.net_wait {
+                    nexts.push((
+                        ModelOp::CloseSock,
+                        ModelState {
+                            open_socks: s.open_socks - 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.net_ops < bound {
+                    nexts.push((
+                        ModelOp::StartNetOp,
+                        ModelState {
+                            net_ops: s.net_ops + 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.net_ops > 0 {
+                    nexts.push((
+                        ModelOp::EndNetOp,
+                        ModelState {
+                            net_ops: s.net_ops - 1,
+                            ..s
+                        },
+                    ));
+                }
+                if !s.net_wait && s.open_socks > 0 {
+                    nexts.push((
+                        ModelOp::ArmNetWait,
+                        ModelState {
+                            net_wait: true,
+                            ..s
+                        },
+                    ));
+                }
+                if s.net_wait {
+                    nexts.push((
+                        ModelOp::DropNetWait,
+                        ModelState {
+                            net_wait: false,
+                            ..s
+                        },
+                    ));
+                }
+                if s.inbox < bound {
+                    nexts.push((
+                        ModelOp::SubmitInbox,
+                        ModelState {
+                            inbox: s.inbox + 1,
+                            ..s
+                        },
+                    ));
+                }
+                if s.inbox > s.blocking_workers {
+                    nexts.push((
+                        ModelOp::CancelInbox,
+                        ModelState {
+                            inbox: s.inbox - 1,
+                            ..s
+                        },
+                    ));
+                }
+                if !s.call_result {
+                    nexts.push((
+                        ModelOp::ProduceResult,
+                        ModelState {
+                            call_result: true,
+                            ..s
+                        },
+                    ));
+                }
+
+                // Host `InterruptHandle::kill()` cancels VM entry: `finish_entry_error(true)`
+                // clears `inbox` while any running `spawn_blocking` OS workers remain active.
+                nexts.push((
+                    ModelOp::KillSandbox,
+                    ModelState {
+                        aborted_blocking: s.aborted_blocking + s.blocking_workers,
+                        blocking_workers: 0,
+                        inbox: 0,
+                        timeline: Timeline::Killed,
+                        ..s
+                    },
+                ));
+
+                if s.guard_quiesced(rules) {
+                    if !s.truly_quiesced() {
+                        return Err("pause_kvm_smp admitted while external work was active");
+                    }
+                    nexts.push((
+                        ModelOp::PauseOrMove,
+                        ModelState {
+                            timeline: Timeline::Paused,
+                            ..s
+                        },
+                    ));
+                } else {
+                    assert_eq!(s.timeline, Timeline::Live);
+                }
+            }
+
+            if s.aborted_blocking > 0 {
+                nexts.push((
+                    ModelOp::ExitBlockingWorker,
+                    ModelState {
+                        aborted_blocking: s.aborted_blocking - 1,
+                        ..s
+                    },
+                ));
+            }
+
+            if matches!(s.timeline, Timeline::Live | Timeline::Killed)
+                && s.sync_fs == 0
+                && s.net_ops == 0
+            {
+                let dead_timeline = s.timeline == Timeline::Killed;
+                let prepped = if dead_timeline || rules.clear_live_on_resume {
+                    ModelState {
+                        open_files: 0,
+                        open_dirs: 0,
+                        aborted_blocking: s.aborted_blocking + s.blocking_workers,
+                        blocking_workers: 0,
+                        open_socks: 0,
+                        net_wait: false,
+                        inbox: 0,
+                        ..s
+                    }
+                } else {
+                    s
+                };
+                if prepped.guard_quiesced(rules) {
+                    if !dead_timeline && !s.truly_quiesced() {
+                        return Err("live resume silently discarded open handles");
+                    }
+                    if !prepped.truly_quiesced() {
+                        return Err("paused resume admitted while OS blocking worker ran");
+                    }
+                    nexts.push((
+                        ModelOp::ResumePaused,
+                        ModelState {
+                            timeline: Timeline::Live,
+                            call_result: true,
+                            ..prepped
+                        },
+                    ));
+                }
+            }
+
+            Ok(nexts)
+        }
+
+        fn init_state() -> ModelState {
+            ModelState {
+                open_files: 0,
+                open_dirs: 0,
+                sync_fs: 0,
+                blocking_workers: 0,
+                aborted_blocking: 0,
+                open_socks: 0,
+                net_ops: 0,
+                net_wait: false,
+                inbox: 0,
+                timeline: Timeline::Live,
+                call_result: false,
+            }
+        }
+
+        fn explore(
+            bound: u8,
+            rules: ModelRules,
+        ) -> Result<HashMap<ModelState, Vec<ModelOp>>, &'static str> {
+            let init = init_state();
+            let mut traces = HashMap::new();
+            let mut queue = VecDeque::new();
+            traces.insert(init, Vec::new());
+            queue.push_back(init);
+
+            while let Some(s) = queue.pop_front() {
+                let prefix = traces[&s].clone();
+                for (op, n) in transitions(s, bound, rules)? {
+                    if let std::collections::hash_map::Entry::Vacant(e) = traces.entry(n) {
+                        let mut next_trace = prefix.clone();
+                        next_trace.push(op);
+                        e.insert(next_trace);
+                        queue.push_back(n);
+                    }
+                }
+            }
+            Ok(traces)
+        }
+
+        /// Replay a concrete `ModelOp` trace against a real `(GuestConfig, PendingCalls)`
+        /// (`HostFs`, `Net`/`SocketTable`, and `Inbox`) and assert refinement at every step.
+        fn verify_real_trace(mount_dir: &Path, trace: &[ModelOp], expected_final: ModelState) {
+            let rules = ModelRules {
+                ignore_aborted_blocking: false,
+                clear_live_on_resume: false,
+            };
+            let config = GuestConfig::new(
+                "unikraft-hyperlight".into(),
+                Some(64 * MIB),
+                0,
+                0,
+                vec![Mount::rw(mount_dir, "/mnt/work")],
+                Some(NetworkPolicy::AllowAll),
+                None,
+                None,
+            );
+            let mut hf = HostFunctions::default();
+            hostfs::register(
+                &config.hostfs,
+                &mut hf,
+                &config.mounts,
+                &config.profile,
+                &config.async_inbox,
+            )
+            .unwrap();
+            config.async_inbox.lock().unwrap().negotiated = true;
+            *config.guest.lock().unwrap() = Guest {
+                has_driver: true,
+                call_in_flight: false,
+                next_wakeup_at: None,
+            };
+            let guard = config.quiescence_guard();
+            let async_calls = async_calls::PendingCalls::new(config.async_inbox.clone());
+
+            let mut file_fds = Vec::new();
+            let mut dir_fds = Vec::new();
+            let mut sync_fs_guards = Vec::new();
+            let mut blocking_fs: Vec<(u64, Box<dyn std::any::Any>)> = Vec::new();
+            let mut aborted_workers: Vec<Box<dyn std::any::Any>> = Vec::new();
+            let mut sock_fds = Vec::new();
+            let mut net_op_guards = Vec::new();
+            let mut net_wait_guard: Option<Box<dyn std::any::Any>> = None;
+            let mut plain_inbox_ids = Vec::new();
+            let mut pending_yield = None;
+            let mut exited = None;
+            let mut async_poisoned = false;
+            let mut cur = init_state();
+
+            let check_agreement =
+                |st: ModelState, cfg: &GuestConfig, grd: &Arc<dyn Fn() -> bool + Send + Sync>| {
+                    let want = st.guard_quiesced(rules);
+                    assert_eq!(
+                        grd(),
+                        want,
+                        "quiescence_guard mismatch at {st:?} for {trace:?}"
+                    );
+                    assert_eq!(
+                        cfg.is_quiesced(),
+                        want,
+                        "GuestConfig::is_quiesced mismatch at {st:?} for {trace:?}"
+                    );
+                    assert_eq!(
+                        cfg.hostfs.open_handle_count(),
+                        usize::from(st.open_files + st.open_dirs),
+                        "HostFs handle count mismatch at {st:?}"
+                    );
+                    assert_eq!(
+                        cfg.net.test_open_socket_count(),
+                        usize::from(st.open_socks),
+                        "SocketTable open count mismatch at {st:?}"
+                    );
+                    assert_eq!(
+                        cfg.async_inbox.lock().unwrap().is_pending(),
+                        st.inbox > 0,
+                        "Inbox pending mismatch at {st:?}"
+                    );
+                };
+
+            check_agreement(cur, &config, &guard);
+
+            for &op in trace {
+                let (_, next_model) = transitions(cur, 1, rules)
+                    .unwrap()
+                    .into_iter()
+                    .find(|(cand, _)| std::mem::discriminant(cand) == std::mem::discriminant(&op))
+                    .unwrap_or_else(|| panic!("op {op:?} not enabled at {cur:?}"));
+
+                match op {
+                    ModelOp::OpenFile => {
+                        file_fds.push(
+                            config
+                                .hostfs
+                                .open_file(0, "note.txt", false, false, false)
+                                .unwrap(),
+                        );
+                    }
+                    ModelOp::CloseFile => {
+                        config.hostfs.close(file_fds.pop().unwrap()).unwrap();
+                    }
+                    ModelOp::OpenDir => {
+                        dir_fds.push(config.hostfs.open_dir(0, "sub").unwrap());
+                    }
+                    ModelOp::CloseDir => {
+                        config.hostfs.close(dir_fds.pop().unwrap()).unwrap();
+                    }
+                    ModelOp::StartSyncFs => {
+                        sync_fs_guards.push(config.hostfs.test_in_flight_guard());
+                    }
+                    ModelOp::EndSyncFs => {
+                        drop(sync_fs_guards.pop().unwrap());
+                    }
+                    ModelOp::StartBlockingFs => {
+                        let id = config
+                            .async_inbox
+                            .lock()
+                            .unwrap()
+                            .submit_reply(std::future::pending())
+                            .unwrap();
+                        blocking_fs.push((id, Box::new(config.hostfs.test_in_flight_guard())));
+                    }
+                    ModelOp::AbortBlockingFsFuture => {
+                        use crate::async_calls::SharedInboxExt;
+                        let (id, worker_guard) = blocking_fs.pop().unwrap();
+                        config.async_inbox.cancel_id(id);
+                        aborted_workers.push(worker_guard);
+                    }
+                    ModelOp::ExitBlockingWorker => {
+                        drop(aborted_workers.pop().unwrap());
+                    }
+                    ModelOp::OpenSock => {
+                        sock_fds.push(config.net.test_open_udp());
+                    }
+                    ModelOp::CloseSock => {
+                        config.net.test_close(sock_fds.pop().unwrap());
+                    }
+                    ModelOp::StartNetOp => {
+                        net_op_guards.push(config.net.test_op_guard());
+                    }
+                    ModelOp::EndNetOp => {
+                        drop(net_op_guards.pop().unwrap());
+                    }
+                    ModelOp::ArmNetWait => {
+                        net_wait_guard = Some(Box::new(config.net.test_arm_wait()));
+                    }
+                    ModelOp::DropNetWait => {
+                        drop(net_wait_guard.take().unwrap());
+                    }
+                    ModelOp::SubmitInbox => {
+                        plain_inbox_ids.push(
+                            config
+                                .async_inbox
+                                .lock()
+                                .unwrap()
+                                .submit_reply(std::future::pending())
+                                .unwrap(),
+                        );
+                    }
+                    ModelOp::CancelInbox => {
+                        use crate::async_calls::SharedInboxExt;
+                        let id = plain_inbox_ids.pop().unwrap();
+                        config.async_inbox.cancel_id(id);
+                    }
+                    ModelOp::ProduceResult => {
+                        *config.result.lock().unwrap() = Some(b"ok".to_vec());
+                        pending_yield = Some(Yield::CallDone);
+                    }
+                    ModelOp::KillSandbox => {
+                        config.finish_entry_error(true);
+                        plain_inbox_ids.clear();
+                        for (_, worker_guard) in blocking_fs.drain(..) {
+                            aborted_workers.push(worker_guard);
+                        }
+                    }
+                    ModelOp::PauseOrMove => {
+                        assert!(guard());
+                        let guest = *config.guest.lock().unwrap();
+                        let negotiated = config.async_inbox.lock().unwrap().negotiated;
+                        let captured = capture_paused_guest_state(
+                            &config,
+                            &mut pending_yield,
+                            guest,
+                            negotiated,
+                        );
+                        if cur.call_result {
+                            assert_eq!(captured.result.as_deref(), Some(&b"ok"[..]));
+                            assert_eq!(captured.pending, Some(Yield::CallDone));
+                        }
+                    }
+                    ModelOp::ResumePaused => {
+                        let dead_timeline = cur.timeline == Timeline::Killed;
+                        let stale_probes: Vec<_> = sock_fds
+                            .iter()
+                            .filter_map(|&fd| config.net.test_revoked_probe(fd))
+                            .collect();
+                        for probe in &stale_probes {
+                            assert!(!probe());
+                        }
+                        prepare_paused_resume(&async_calls, &config, dead_timeline);
+                        if dead_timeline {
+                            file_fds.clear();
+                            dir_fds.clear();
+                            sock_fds.clear();
+                            net_wait_guard = None;
+                            plain_inbox_ids.clear();
+                            for probe in &stale_probes {
+                                assert!(probe(), "dead-timeline socket must be revoked on reset");
+                            }
+                        }
+                        assert!(
+                            guard(),
+                            "destination must be quiesced when ResumePaused fires"
+                        );
+                        apply_resumed_paused_state(
+                            &async_calls,
+                            &config,
+                            &mut exited,
+                            &mut pending_yield,
+                            &mut async_poisoned,
+                            PausedGuestState {
+                                guest: Guest {
+                                    has_driver: true,
+                                    call_in_flight: false,
+                                    next_wakeup_at: None,
+                                },
+                                pending: Some(Yield::CallDone),
+                                result: Some(b"ok".to_vec()),
+                                async_negotiated: true,
+                            },
+                        );
+                        assert_eq!(config.result.lock().unwrap().as_deref(), Some(&b"ok"[..]));
+                        assert_eq!(pending_yield, Some(Yield::CallDone));
+                    }
+                }
+
+                // Also verify that non-dead `prepare_paused_resume(..., false)` never
+                // discards active handles on a live unquiesced sandbox.
+                if next_model.timeline == Timeline::Live && !next_model.truly_quiesced() {
+                    prepare_paused_resume(&async_calls, &config, false);
+                    assert!(!guard());
+                }
+
+                cur = next_model;
+                check_agreement(cur, &config, &guard);
+            }
+            assert_eq!(cur, expected_final);
+        }
+
+        let sound_rules = ModelRules {
+            ignore_aborted_blocking: false,
+            clear_live_on_resume: false,
+        };
+        let bound2 = explore(2, sound_rules)
+            .expect("production quiescence and paused-move transition rules must hold");
+        assert!(
+            bound2.len() >= 1_000,
+            "expected comprehensive state exploration, visited {} states",
+            bound2.len()
+        );
+
+        // Execute real `(GuestConfig, PendingCalls)` refinement across every reachable
+        // state at `bound = 1`.
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), b"x").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+        let bound1 = explore(1, sound_rules).unwrap();
+        assert!(bound1.len() >= 500);
+        for (&state, trace) in &bound1 {
+            verify_real_trace(dir.path(), trace, state);
+        }
+
+        let mut negative_checked = HashSet::new();
+        negative_checked.insert(
+            explore(
+                2,
+                ModelRules {
+                    ignore_aborted_blocking: true,
+                    clear_live_on_resume: false,
+                },
+            )
+            .unwrap_err(),
+        );
+        negative_checked.insert(
+            explore(
+                2,
+                ModelRules {
+                    ignore_aborted_blocking: false,
+                    clear_live_on_resume: true,
+                },
+            )
+            .unwrap_err(),
+        );
+        assert!(negative_checked.contains("pause_kvm_smp admitted while external work was active"));
+        assert!(negative_checked.contains("live resume silently discarded open handles"));
+    }
 }
