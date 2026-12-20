@@ -1463,7 +1463,7 @@ pub(crate) struct GuestConfig {
     /// Host networking state (`None` = networking disabled).  Shared with
     /// the `net_*` host functions; kept here for the inter-step wait of
     /// the cooperative step model.
-    net: Option<Arc<hostnet::Net>>,
+    net: Arc<hostnet::Net>,
     hostfs: Arc<hostfs::HostFs>,
     /// Events from the guest's last entry, in order; shared with the event
     /// host functions, which push, and drained by [`absorb`](Self::absorb).
@@ -1512,9 +1512,12 @@ impl GuestConfig {
                 .as_ref()
                 .map(|_| NetworkPolicy::AllowList(AllowList::empty()))
         });
-        let net = network.map(|policy| {
-            Arc::new(hostnet::Net::new(policy, listen_ports).with_listen_redirect(listen_redirect))
-        });
+        let net = match network {
+            Some(policy) => Arc::new(
+                hostnet::Net::new(policy, listen_ports).with_listen_redirect(listen_redirect),
+            ),
+            None => Arc::new(hostnet::Net::disabled()),
+        };
         let async_inbox = async_calls::new_shared_inbox();
         let async_calls = Arc::new(async_calls::PendingCalls::new(async_inbox.clone()));
         Self {
@@ -1962,10 +1965,7 @@ impl GuestConfig {
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
-        let net = self
-            .net
-            .clone()
-            .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+        let net = self.net.clone();
         let prof = self.profile.clone();
         let console = self.console.clone();
         target.register_host_function(
@@ -2027,15 +2027,7 @@ impl GuestConfig {
         // a guest saved under one and restored without it has its sockets
         // die on resume, and one saved without and restored under one gets
         // to use the network.
-        match &self.net {
-            Some(net) => hostnet::register(target, net, &self.profile, &self.async_inbox)?,
-            None => hostnet::register(
-                target,
-                &Arc::new(hostnet::Net::disabled()),
-                &self.profile,
-                &self.async_inbox,
-            )?,
-        }
+        hostnet::register(target, &self.net, &self.profile, &self.async_inbox)?;
 
         Ok(())
     }
@@ -2151,10 +2143,7 @@ impl GuestConfig {
         )?;
         if !report.batch.is_empty() {
             let filesystem = self.batch_filesystem.lock().unwrap().clone();
-            let net = self
-                .net
-                .clone()
-                .unwrap_or_else(|| Arc::new(hostnet::Net::disabled()));
+            let net = self.net.clone();
             let ids = self.profile.time("halt submissions", || {
                 async_batch::submit(
                     report.batch,
@@ -2241,7 +2230,7 @@ impl GuestConfig {
     /// means the guest is blocked for good: nothing the host watches, or
     /// could watch, will ever change its state.
     fn can_wake(&self) -> bool {
-        self.next_wakeup_at().is_some() || self.net.as_ref().is_some_and(|n| n.has_waitable())
+        self.next_wakeup_at().is_some() || self.net.has_waitable() || self.net.has_reactor_work()
     }
 }
 
@@ -3165,6 +3154,7 @@ impl SandboxBuilder {
                 _ => None,
             }
         };
+        sandbox.bind_net_user_scratch(&cfg.net);
         let async_calls = cfg.async_calls.clone();
         let mut app = AppSandbox {
             sandbox,
@@ -3301,6 +3291,72 @@ impl From<String> for Exec {
 /// and [`restore`](Self::restore) / [`restore_from`](Self::restore_from)
 /// bring it back.  Dropping the sandbox tears
 /// the VM down and releases every host socket it held.
+struct HyperlightUserScratch(hyperlight_host::UserScratchHandle);
+
+impl hostnet::UserScratchAccess for HyperlightUserScratch {
+    fn user_scratch_gpa_bounds(&self) -> Option<(u64, usize)> {
+        self.0.gpa_bounds()
+    }
+
+    fn with_user_scratch(
+        &self,
+        offset: usize,
+        len: usize,
+        f: &mut hostnet::RingScratchCallback<'_>,
+    ) -> std::result::Result<bool, i32> {
+        let mut inner_res = Ok(());
+        match self.0.with_user_scratch(offset, len, |mem, base| {
+            let view = hostnet::HostSharedMemoryView::new(mem, base, len);
+            inner_res = f(&view);
+            Ok(())
+        }) {
+            Ok(Some(())) => inner_res.map(|()| true),
+            Ok(None) => Ok(false),
+            Err(_) => Err(errno::EFAULT),
+        }
+    }
+}
+
+trait SandboxUserScratchExt {
+    fn bind_net_user_scratch(&self, net: &hostnet::Net);
+    fn pump_stopped_net_rings(
+        &mut self,
+        net: &hostnet::Net,
+        post_step_recheck: bool,
+    ) -> Result<bool>;
+}
+
+impl SandboxUserScratchExt for Sandbox {
+    fn bind_net_user_scratch(&self, net: &hostnet::Net) {
+        net.set_user_scratch(Some(Arc::new(HyperlightUserScratch(
+            self.user_scratch_handle(),
+        ))));
+    }
+
+    fn pump_stopped_net_rings(
+        &mut self,
+        net: &hostnet::Net,
+        post_step_recheck: bool,
+    ) -> Result<bool> {
+        if !net.has_bound_rings() {
+            return Ok(false);
+        }
+        let sandbox = &mut *self;
+        net.pump_stopped_rings_with(post_step_recheck, &mut |offset, len, f| {
+            let mut inner_res = Ok(());
+            sandbox
+                .with_stopped_user_scratch(offset, len, |mem, base| {
+                    let view = hostnet::HostSharedMemoryView::new(mem, base, len);
+                    inner_res = f(&view);
+                    Ok(())
+                })
+                .map_err(|_| errno::EFAULT)?;
+            inner_res
+        })
+        .map_err(|e| Error::Wait(std::io::Error::from_raw_os_error(e)))
+    }
+}
+
 pub struct AppSandbox {
     sandbox: Sandbox,
     config: GuestConfig,
@@ -3501,23 +3557,23 @@ impl AppSandbox {
         if let Some(exit) = self.exited {
             return Ok(exit);
         }
-        if !self.async_calls.is_pending()
-            && self
-                .config
-                .net
-                .as_ref()
-                .is_some_and(|net| net.needs_async_wait())
-        {
+        let _ = self
+            .sandbox
+            .pump_stopped_net_rings(&self.config.net, false)?;
+        // Interest in a socket needs a wait the guest submits; an unrelated
+        // call still pending must not keep that wait from being asked for.
+        if self.config.net.needs_async_wait() {
+            self.config.net.ack_all_ring_irqs();
             let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
             if !matches!(self.note(yielded), Yield::Blocked { .. }) {
                 return Ok(yielded);
             }
-            if self
-                .config
-                .net
-                .as_ref()
-                .is_some_and(|net| net.needs_async_wait())
-            {
+            let _ = self
+                .sandbox
+                .pump_stopped_net_rings(&self.config.net, false)?;
+            // With another call pending the guest may be parked on that
+            // alone, having armed an interest it no longer waits on.
+            if !self.async_calls.is_pending() && self.config.net.needs_async_wait() {
                 return Err(Error::Wait(std::io::Error::other(
                     "the kernel did not submit an asynchronous network wait",
                 )));
@@ -3533,23 +3589,38 @@ impl AppSandbox {
         // Waiting holds no state outside `async_calls`: a completion is moved
         // into the batch only when poll_batch returns Ready, so giving up the
         // wait at `deadline` loses nothing and the sandbox stays usable.
-        let woke = {
-            let wait = poll_fn(|cx| self.async_calls.poll_batch(cx));
-            match deadline {
-                None => Some(wait.await),
-                Some(deadline) => {
-                    tokio::time::timeout_at(tokio::time::Instant::from_std(deadline), wait)
-                        .await
-                        .ok()
-                }
-            }
+        let completed = if !self.async_calls.is_pending()
+            && self.config.net.pending_ring_irq_epoch().is_some()
+        {
+            false
+        } else {
+            let mut wait_timer = timer::DeadlineTimer::default();
+            let woke = poll_fn(|cx| match self.async_calls.poll_batch(cx) {
+                std::task::Poll::Ready(res) => std::task::Poll::Ready(res.map(Some)),
+                std::task::Poll::Pending => match self.config.net.poll_stream_rings(cx) {
+                    Ok(Some(_ep)) => std::task::Poll::Ready(Ok(Some(async_calls::Wake::Timer))),
+                    Ok(None) => match deadline {
+                        Some(dl) if wait_timer.poll_until(dl, cx).is_ready() => {
+                            std::task::Poll::Ready(Ok(None))
+                        }
+                        _ => std::task::Poll::Pending,
+                    },
+                    Err(err) => std::task::Poll::Ready(Err(err)),
+                },
+            })
+            .await
+            .map_err(Error::Wait)?;
+            let Some(woke) = woke else {
+                return Ok(Yield::Blocked {
+                    until: self.config.next_wakeup_at(),
+                });
+            };
+            woke == async_calls::Wake::Calls
         };
-        let Some(woke) = woke else {
-            return Ok(Yield::Blocked {
-                until: self.config.next_wakeup_at(),
-            });
-        };
-        let completed = woke.map_err(Error::Wait)? == async_calls::Wake::Calls;
+        let _ = self
+            .sandbox
+            .pump_stopped_net_rings(&self.config.net, false)?;
+        self.config.net.ack_all_ring_irqs();
         let result = if completed {
             self.config.enter(
                 &mut self.sandbox,
@@ -3761,6 +3832,7 @@ impl AppSandbox {
     pub fn snapshot(&mut self) -> Result<Arc<Snapshot>> {
         self.check_snapshot()?;
         let snapshot = self.sandbox.snapshot()?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
         self.mark_clean()?;
         record_scratch_mb(snapshot, self.config.scratch_size.map(|size| size / MIB))
     }
@@ -3815,6 +3887,7 @@ impl AppSandbox {
         let options = SnapshotOptions::default().scratch_size(mb_to_bytes(mb));
         let snapshot = self.sandbox.snapshot_with_options(&options)?;
         // The sandbox continues from the capture, on its scratch size.
+        self.sandbox.bind_net_user_scratch(&self.config.net);
         self.config.scratch_size = Some(mb_to_bytes(mb));
         self.mark_clean()?;
         record_scratch_mb(snapshot, Some(mb))
@@ -3868,9 +3941,8 @@ impl AppSandbox {
         // The host sockets belong to the guest state just discarded; the
         // restored guest re-creates the ones it holds on its resume entry.
         self.config.hostfs.reset();
-        if let Some(net) = &self.config.net {
-            net.reset();
-        }
+        self.config.net.reset();
+        self.sandbox.bind_net_user_scratch(&self.config.net);
         self.exited = None;
         self.pending = None;
         self.async_calls.clear();
@@ -3982,16 +4054,16 @@ impl AppSandbox {
     /// without a network ([`SandboxBuilder::network`] or
     /// [`SandboxBuilder::listen_ports`]).  The listen ports stay as they were.
     pub fn set_network_policy(&mut self, policy: NetworkPolicy) -> Result<()> {
-        let Some(net) = &self.config.net else {
+        if !self.config.net.is_enabled() {
             return Err(Error::NetworkDisabled);
-        };
+        }
         let policy = policy.detached();
         let resolv_conf = self.config.resolv_conf.lock().unwrap().clone();
         if !resolv_conf.is_empty() {
             policy.exempt_resolvers(net_policy::resolv_conf_nameservers(&resolv_conf));
         }
         // A sandbox with a `Net` was booted with a policy to replace.
-        let replaced = net.set_policy(policy);
+        let replaced = self.config.net.set_policy(policy);
         debug_assert!(replaced);
         Ok(())
     }
@@ -4029,7 +4101,7 @@ impl AppSandbox {
     /// redirect on new ports; one the guest bound to port 0 is given a new
     /// guest port too.
     pub fn listen_addr(&self, port: u16) -> Option<SocketAddr> {
-        self.config.net.as_ref()?.listen_addr(port)
+        self.config.net.listen_addr(port)
     }
 }
 
@@ -4442,8 +4514,12 @@ mod tests {
     fn listen_ports_alone_enable_networking() {
         let config =
             |ports| GuestConfig::new(String::new(), None, 0, 0, Vec::new(), None, ports, None);
-        assert!(config(None).net.is_none());
-        assert!(config(Some(ListenPorts::from_ports([8080]))).net.is_some());
+        assert!(!config(None).net.is_enabled());
+        assert!(
+            config(Some(ListenPorts::from_ports([8080])))
+                .net
+                .is_enabled()
+        );
     }
 
     #[test]
