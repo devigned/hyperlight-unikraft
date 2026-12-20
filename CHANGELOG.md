@@ -7,10 +7,107 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 ### Added
 
 - `AppSandbox::set_network_policy` gives a sandbox reused across restores a policy per run (#368): set after the restore that starts a run, it decides that run's connects, sends and DNS questions, with nothing learned from earlier runs, and `Error::NetworkDisabled` for a sandbox booted without a network.
+- Multi-vCPU execution (`2..=8` vCPUs) on Linux x86-64 (KVM by default, plus
+  MSHV under `--features mshv`), Windows x86-64 WHP, and macOS Apple Silicon
+  `Hypervisor.framework` behind the `smp` and `smp-embedded-guest` features
+  (`SandboxBuilder::vcpus`, `SandboxBuilder::smp_cpl0_syscalls`,
+  `SandboxBuilder::from_embedded_smp_elf` / `from_embedded_smp_cpl0`,
+  `SandboxBuilder::sealed_smp_initrd` / `SealedSmpInitrd`,
+  `SandboxBuilder::smp_timeout`, `AppSandbox::smp_exit_stats` /
+  `kvm_smp_exit_stats` / `mshv_smp_exit_stats` / `whp_smp_exit_stats` /
+  `hvf_smp_exit_stats`, `hluk run --cpus`, `run.cpus` in `hluk.toml`, and
+  `hluk run --smp-elf` / `--smp-cpl0`), with stream-sealed read-only CPIO initrd
+  windows up to 268,435,456 bytes (256 MiB), concurrent AP `fs_*` and `net_*`
+  host calls, bounded `AppSandbox::step_until` waits across `"hl-smp-reactor"`,
+  and explicit 1-to-N snapshot refusal (`Error::Vcpus`; see
+  [`docs/smp.md`](docs/smp.md)).
+- Linear 1-to-1 stopped-machine live move (`PausedMachine` format version 3,
+  `PausedBackendKind`, `AppSandbox::{pause_smp, resume_paused_smp, move_smp}`,
+  `SandboxBuilder::restore_paused_smp`, KVM-only `*_kvm_smp` wrappers, and
+  `AppSandbox::is_external_resources_quiesced`) across Linux x86-64 KVM
+  (`enable_apicv=N`), Linux x86-64 `/dev/mshv` (`--features mshv`), and macOS
+  Apple Silicon HVF SMP sandboxes, gated by external-resource quiescence across
+  `HostFs`, `SocketTable`, and pending async host calls, rejecting cross-backend
+  tokens before mutating destination state, and supporting in-place recovery of
+  sandboxes cancelled by `InterruptHandle::kill()` (Windows WHP returns
+  `HyperlightError::NotSupported`).
+- `StdinCanceller` (`AppSandbox::stdin_canceller`), ending in-progress Unix
+  `ReadStdin` waits in 50 ms poll slices (and on `AppSandbox` drop) so host
+  cancellation does not leave a vCPU blocked on standard input.
+- Opt-in `crashdump` and `gdb` Cargo features across single-vCPU and `2..=8`
+  vCPU sandboxes on Linux x86-64 (KVM and MSHV), Windows x86-64 WHP, and macOS
+  Apple Silicon HVF: `SandboxBuilder::guest_core_dump`,
+  `AppSandbox::generate_crashdump`, `AppSandbox::generate_crashdump_to_dir`, and
+  `hluk run --core-dump` / `--crashdump-dir <DIR>` for multi-vCPU ELF64
+  `ET_CORE` dumps, plus `SandboxBuilder::guest_debug_port` and
+  `hluk run --gdb <PORT>` (in debug builds) for multi-thread all-stop GDB Remote
+  Serial Protocol debugging.
 
 ### Changed
 
 - `AppSandbox::restore` puts back the network policy the sandbox was booted with and forgets the DNS answers recorded since, as a guest booted from the snapshot would have none (#368). A guest that kept an address in memory from before the snapshot must ask DNS for it again under an allow list or a filter.
+- Migrated host/guest wire codecs and embedded kernels to Hyperlight ABI 14;
+  snapshots saved by v0.22.1 and earlier releases are refused and must be saved
+  again.
+- Cold-boot rootfs inspection now buffers CPIO header scans (256 KiB read-ahead
+  with in-buffer `seek_relative`, early driver stop when `scratch_mb` is set,
+  and an 8-slot stat-validated cache for archives >= 64 KiB), paired with
+  Hyperlight's lazy on-demand WHP surrogate pool (`0` initial, up to `512` max)
+  and SLAT range pre-population on Windows.
+- Multi-vCPU KVM and Unikraft guest execution now stage `SealedKvmSmpInitrd` in
+  `2 MiB`-aligned read-only anonymous THP memory pre-faulted into Stage-2 EPT
+  (`KVM_PRE_FAULT_MEMORY`), share physical frames across read-only private
+  `ramfs` `mmap` slices (`32` slots, `64 MiB` cap, privatized on
+  `mprotect(PROT_WRITE)` or `MADV_DONTNEED`), route SMP `hostsock` sends and
+  connects synchronously over per-vCPU `G2H` lanes without pinning vCPU 0
+  callers (with initial datagram `POLLOUT` and optimistic non-blocking
+  `recvfrom`), coalesce cross-CPU TLB shootdowns on process teardown, and spin
+  briefly (`8 us`) before `ParkVcpu` while peer vCPUs are active.
+- Multi-vCPU guest scaling and large-page Stage-1 support: Unikraft now maps
+  aligned read-only `ramfs` slices with `2 MiB` Stage-1 leaves and
+  break-before-make splits on sub-page `mprotect`/`munmap`/`MADV_DONTNEED`,
+  loads VFS ELF headers via bounded `pread` with `MAP_ALIGNED` PIE placement,
+  scales `dentry_hash_lock`, `ramfs_lock`, and per-inode `rn_iolock` for
+  concurrent `pread`, and uses wake-one contended mutexes and per-CPU `4 KiB`
+  allocator magazines with pre-faulted stack headroom; Hyperlight decodes
+  `2 MiB` and `1 GiB` guest Stage-1 block leaves across snapshots,
+  `PausedMachine` moves, `ET_CORE` crash dumps, and GDB GVA translation.
+- Multi-vCPU async reactor, BSP parking, and VMA/fdtab/pipe scaling: multi-vCPU
+  sandboxes now run a persistent `"hl-smp-reactor"` Tokio thread that polls
+  async host calls, timers, and socket waits concurrently during VM entries and
+  wakes parked CPU 0 via vector `0xf4` (`SmpWakeHandle::signal_pv_irq` +
+  `"AsyncHostCallPoll"`); `Net::poll` clones `Arc<OwnedFd>` without `dup`
+  syscalls; Hyperlight parks idle BSP 0 on per-vCPU condition variables, reuses
+  bounded `64 KiB` `G2hBuffers`, and elides HVF `WAKE_VECTOR` vIRQs on parked
+  APs with unified `CNTVOFF_EL2` and `QOS_CLASS_USER_INTERACTIVE`; Unikraft
+  augments its VMA RB-tree for $O(\log N)$ gap search, walks fdtab bitmaps and
+  reuses sole tables across `execve` on clean APs, serializes pipes with a
+  spinlock and edge-gated `POLLOUT`, and fences signal delivery against blocking
+  polls and sleeps.
+- Per-socket `68 KiB` `HostSockRing` TCP stream rings with zero-exit ping-pong
+  hot-polling, opportunistic `2 MiB` anonymous THP, and paravirtualized
+  spin/steal-time hints (`SNAPSHOT_CONTRACT` bumped to 19; `PausedMachine`
+  format version bumped to 3): connected non-DNS TCP stream sockets lazily bind
+  a `17`-page user-scratch ring (`net_stream_ring_bind`,
+  `net_stream_ring_unbind`, `net_stream_kick` backed by `UserScratchHandle` and
+  `with_stopped_user_scratch`) pumped immediately on `net_stream_kick` and
+  concurrently by `"hl-smp-reactor"` (`100 us` `OFF_HOST_TX_ACTIVE` hot-poll
+  window with bounded shared-memory peeks and `SeqCst` Dekker cool-down, `15 us`
+  guest `epoll_wait` ring spin, `0xf4` PV IRQ wakeups, `host_rx_parked`
+  full-window backpressure, and synchronous unbind/close detach) and between
+  steps on 1-vCPU; Unikraft faults opportunistic `2 MiB` frames on
+  `MADV_HUGEPAGE`, `MAP_SHARED`, and `>= 4 MiB` anonymous VMAs and yields
+  contended spinlocks via KVM `MSR_KVM_STEAL_TIME` + `KVM_HC_SCHED_YIELD` and
+  MSHV `HvCallNotifyLongSpinWait` (`4,096`-spin threshold).
+- Shared-PT x86-64 TLB unmap quarantine, direct idle-CPU wake placement, `O(1)`
+  `ramfs` dentry hashing, and unpopulated-scratch `PausedMachine` capture:
+  Unikraft quarantines sole-owner and exiting x86-64 VMA unmaps (`<= 64` VMAs /
+  `32 MiB`) and flushes sole-owner `mprotect` locally, places woken unpinned
+  threads onto idle vCPUs with `8 us` pre-park polling, and indexes `ramfs`
+  directories with open-chained FNV-1a hashes and single-walk `ukcpio`
+  extraction; Hyperlight skips unpopulated scratch pages during `PausedMachine`
+  capture and memoizes `SparsePageBlob` SHA-256 digests across moves and
+  cold restores.
 
 ## [v0.22.1]
 

@@ -16,7 +16,7 @@ child cannot consume another waiter's notification.
 
 ## Configuration
 
-See `../defconfig-elfloader` for the full kconfig used to build this kernel. The arm64 build adds `../defconfig-elfloader.arm64` on top.
+See `../defconfig-elfloader` for the single-vCPU kconfig (with `../defconfig-elfloader.arm64` overlaid on arm64), and `../defconfig-elfloader.smp` (with `../defconfig-elfloader.smp.arm64` on arm64) for the multi-vCPU (`2..=8` vCPU) SMP kconfig.
 
 ## Rebuilding from source
 
@@ -32,11 +32,13 @@ The kernel is built from three git submodules pinned under `kernel/`:
 # Initialise submodules (first time only)
 git submodule update --init --recursive
 
-# Build both kernels (or one: just build-kernel arm64)
+# Build and verify single-vCPU kernels (Docker or Podman; $CONTAINER_ENGINE overrides)
 just build-kernel
-
-# Verify the committed binaries match source (CI uses this)
 just verify-kernel
+
+# Build and verify multi-vCPU SMP kernels into kernel/.build/elfloader_hyperlight-smp-<arch>
+just build-smp-kernel
+just verify-smp-kernel
 ```
 
 Both are built in an amd64 Docker builder (emulated on an arm64 host), so they come out the same on any host; the arm64 one is cross-compiled (`gcc-aarch64-linux-gnu` in `Dockerfile.build`).
