@@ -458,7 +458,7 @@ struct GuestBind {
 }
 
 struct Socket {
-    handle: OwnedFd,
+    handle: Arc<OwnedFd>,
     meta: SockMeta,
     registration: Option<AsyncSocket>,
     /// What the guest is parked on, as learnt from its `net_poll` answers:
@@ -543,7 +543,7 @@ impl SocketTable {
         self.sockets.insert(
             fd,
             Socket {
-                handle: sock,
+                handle: Arc::new(sock),
                 meta: SockMeta {
                     udp,
                     peer: None,
@@ -636,7 +636,7 @@ impl SocketTable {
         // new one: binding first would fail with EADDRINUSE.
         let entry = self.entry_mut(fd)?;
         entry.registration = None;
-        entry.handle = sock;
+        entry.handle = Arc::new(sock);
         entry.meta.peer = None;
         if let Some(addr) = bound {
             net::bind(self.get(fd)?, &addr).map_err(from_rustix)?;
@@ -676,13 +676,16 @@ impl SocketTable {
         // Replacing the old socket closes it.
         let entry = self.entry_mut(fd)?;
         entry.registration = None;
-        entry.handle = sock;
+        entry.handle = Arc::new(sock);
         entry.meta.peer = Some(addr);
         Ok(())
     }
 
     fn get(&self, fd: i32) -> Res<&OwnedFd> {
-        self.sockets.get(&fd).map(|s| &s.handle).ok_or(errno::EBADF)
+        self.sockets
+            .get(&fd)
+            .map(|s| s.handle.as_ref())
+            .ok_or(errno::EBADF)
     }
 
     fn remove(&mut self, fd: i32) -> Res<Socket> {
@@ -832,6 +835,31 @@ impl Net {
 
     /// The network of a guest with no policy: every `socket()` is refused
     /// with `EACCES`, as a policy refuses a destination.
+    #[allow(dead_code)]
+    pub(crate) fn set_reactor_runtime(&self, _handle: tokio::runtime::Handle) {}
+
+    #[allow(dead_code)]
+    pub(crate) fn set_reactor_step_active(&self, _active: bool) {}
+
+    #[allow(dead_code)]
+    pub(crate) fn flush_active_step_rings(&self) {}
+
+    #[allow(dead_code)]
+    pub(crate) fn poll_stream_rings(&self, _cx: &mut Context<'_>) -> std::io::Result<Option<u64>> {
+        Ok(None)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn poll_stream_rings_for_reactor(
+        &self,
+        _cx: &mut Context<'_>,
+    ) -> std::io::Result<(Option<u64>, bool)> {
+        Ok((None, false))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn ack_ring_irq(&self, _epoch: u64) {}
+
     pub(crate) fn disabled() -> Self {
         Self {
             table: Mutex::new(SocketTable::new()),
@@ -917,7 +945,7 @@ impl Net {
         self: &Arc<Self>,
         addr: SocketAddr,
         udp: bool,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
         operation: impl FnOnce(&Self) -> i32 + Send + 'static,
     ) -> Vec<u8> {
         let Some(policy) = self.policy() else {
@@ -958,7 +986,7 @@ impl Net {
         self: &Arc<Self>,
         fd: i32,
         addr: SocketAddr,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
     ) -> Vec<u8> {
         let meta = match self.table().meta(fd) {
             Ok(meta) => meta,
@@ -976,7 +1004,7 @@ impl Net {
         self: &Arc<Self>,
         fd: i32,
         data: Vec<u8>,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
     ) -> Vec<u8> {
         let meta = match self.table().meta(fd) {
             Ok(meta) => meta,
@@ -997,7 +1025,7 @@ impl Net {
         fd: i32,
         data: Vec<u8>,
         addr: SocketAddr,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
     ) -> Vec<u8> {
         let udp = match self.table().meta(fd) {
             Ok(meta) => meta.udp,
@@ -1694,20 +1722,24 @@ impl Net {
     /// count and the revents per entry; an fd the guest does not own
     /// reports `POLLNVAL`.
     fn poll(&self, entries: &[(i32, i16)], timeout_ms: i32) -> (i32, Vec<i16>) {
-        let mut tbl = self.table();
         let mut revents = vec![0i16; entries.len()];
-        let mut fds = Vec::with_capacity(entries.len());
+        let mut handles = Vec::with_capacity(entries.len());
         let mut index = Vec::with_capacity(entries.len());
         let mut invalid = 0i32;
-        for (i, &(fd, events)) in entries.iter().enumerate() {
-            match tbl.get(fd) {
-                Ok(s) => {
-                    fds.push(PollFd::new(s, poll_flags(events)));
-                    index.push(i);
-                }
-                Err(_) => {
-                    revents[i] = POLLNVAL;
-                    invalid += 1;
+        let mut buffered = false;
+        {
+            let tbl = self.table();
+            for (i, &(fd, events)) in entries.iter().enumerate() {
+                match tbl.sockets.get(&fd) {
+                    Some(s) => {
+                        buffered |= events & POLLIN != 0 && s.has_accepted();
+                        handles.push(Arc::clone(&s.handle));
+                        index.push(i);
+                    }
+                    None => {
+                        revents[i] = POLLNVAL;
+                        invalid += 1;
+                    }
                 }
             }
         }
@@ -1716,9 +1748,6 @@ impl Net {
         // host call would freeze the vCPU and the embedder's thread with no
         // way to interrupt either; waiting is the host's job between
         // entries (see poll_ready), so an indefinite timeout is refused.
-        let buffered = entries.iter().any(|&(fd, events)| {
-            events & POLLIN != 0 && tbl.sockets.get(&fd).is_some_and(Socket::has_accepted)
-        });
         let timeout_ms = if invalid > 0 {
             0
         } else {
@@ -1732,11 +1761,16 @@ impl Net {
             tv_sec: (timeout_ms / 1000) as _,
             tv_nsec: ((timeout_ms % 1000) * 1_000_000) as _,
         };
-        if fds.is_empty() {
+        if handles.is_empty() {
             // Nothing to poll: sleep for the timeout, as Linux does.
             std::thread::sleep(Duration::from_millis(timeout_ms));
             return (invalid, revents);
         }
+        let mut fds: Vec<PollFd<'_>> = handles
+            .iter()
+            .zip(&index)
+            .map(|(h, &i)| PollFd::new(h.as_ref(), poll_flags(entries[i].1)))
+            .collect();
         let mut ready = match rustix::event::poll(&mut fds, Some(&timeout)) {
             Ok(ready) => {
                 for (pfd, &i) in fds.iter().zip(&index) {
@@ -1747,6 +1781,7 @@ impl Net {
             Err(e) => -from_rustix(e),
         };
         drop(fds);
+        let mut tbl = self.table();
         if ready >= 0 {
             for (i, &(fd, events)) in entries.iter().enumerate() {
                 if events & POLLIN != 0 && tbl.sockets.get(&fd).is_some_and(Socket::has_accepted) {
@@ -1848,7 +1883,7 @@ impl Net {
         self.has_waitable() && !self.async_waiting.load(Ordering::Relaxed)
     }
 
-    fn wait_reply(self: &Arc<Self>, inbox: &Arc<Mutex<crate::async_calls::Inbox>>) -> Vec<u8> {
+    fn wait_reply(self: &Arc<Self>, inbox: &Arc<crate::async_calls::InboxMutex>) -> Vec<u8> {
         if !self.has_waitable() {
             return int_reply(0);
         }
@@ -2218,7 +2253,7 @@ impl Net {
     pub(crate) fn async_reply(
         self: &Arc<Self>,
         request: AsyncRequest,
-        inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+        inbox: &Arc<crate::async_calls::InboxMutex>,
         profile: &Arc<crate::profile::Profile>,
     ) -> Vec<u8> {
         match request {
@@ -2295,7 +2330,7 @@ pub(crate) fn register(
     target: &mut impl Registerable,
     net: &Arc<Net>,
     profile: &Arc<crate::profile::Profile>,
-    inbox: &Arc<Mutex<crate::async_calls::Inbox>>,
+    inbox: &Arc<crate::async_calls::InboxMutex>,
 ) -> hyperlight_host::Result<()> {
     let net = net.clone();
     let n = net.clone();
@@ -2705,7 +2740,7 @@ mod tests {
                 // accept would then fail with EAGAIN.
                 wait(&net, listener, POLLIN);
                 let baseline = net.table().sockets.len();
-                let mut engine = PendingCalls::default();
+                let engine = PendingCalls::default();
                 engine.inbox.lock().unwrap().negotiated = true;
                 let request = if accept {
                     SocketRequest::Accept(listener)
@@ -2725,7 +2760,7 @@ mod tests {
                     "submission must be lazy"
                 );
                 if outcome == "unpolled" {
-                    engine.inbox.lock().unwrap().cancel(id);
+                    crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id);
                     engine.clear();
                     assert_eq!(net.table().sockets.len(), baseline);
                     continue;
@@ -2734,15 +2769,22 @@ mod tests {
                     poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
                     Wake::Calls
                 );
-                let bytes = engine.take_batch();
-                let fd = i32::from_le_bytes(bytes[21..25].try_into().unwrap());
+                let staged = engine.batch();
+                let fd = i32::from_le_bytes(staged[21..25].try_into().unwrap());
                 assert!(fd >= 0);
                 assert_eq!(net.table().sockets.len(), baseline + 1);
                 match outcome {
-                    "cancel" => engine.inbox.lock().unwrap().cancel(id),
-                    "clear" => engine.clear(),
-                    "drop" => drop(engine),
+                    "cancel" => crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id),
+                    "clear" => {
+                        engine.take_batch();
+                        engine.clear();
+                    }
+                    "drop" => {
+                        engine.take_batch();
+                        drop(engine);
+                    }
                     "deliver" => {
+                        engine.take_batch();
                         engine.delivered();
                         engine.clear();
                         assert_eq!(net.table().sockets.len(), baseline + 1);
@@ -2777,7 +2819,7 @@ mod tests {
         for polled in [false, true] {
             let net = open_net();
             let fd = tcp(&net);
-            let mut engine = PendingCalls::default();
+            let engine = PendingCalls::default();
             engine.inbox.lock().unwrap().negotiated = true;
             let reply = net.async_reply(
                 AsyncRequest::Socket(SocketRequest::Close(fd)),
@@ -2788,7 +2830,7 @@ mod tests {
             if polled {
                 poll_fn(|cx| engine.poll_batch(cx)).await.unwrap();
             }
-            engine.inbox.lock().unwrap().cancel(id);
+            crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id);
             assert!(!net.table().sockets.contains_key(&fd));
             engine.clear();
         }
@@ -2800,12 +2842,12 @@ mod tests {
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
         net.poll(&[(fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let first = net.wait_reply(&engine.inbox);
         let id = u64::from_le_bytes(first[1..].try_into().unwrap());
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
-        engine.inbox.lock().unwrap().cancel(id);
+        crate::async_calls::SharedInboxExt::cancel_id(&*engine.inbox, id);
         let next = net.wait_reply(&engine.inbox);
         assert_eq!(next[0], 2);
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
@@ -2833,7 +2875,7 @@ mod tests {
             NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap()),
             None,
         ));
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let called = Arc::new(AtomicBool::new(false));
         let operation = called.clone();
@@ -3043,7 +3085,7 @@ mod tests {
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
         net.poll(&[(fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         queue_network(&net, &engine);
         assert!(
             poll_fn(|cx| engine.poll_batch(cx))
@@ -3179,7 +3221,7 @@ mod tests {
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
         net.poll(&[(fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         queue_network(&net, &engine);
 
         assert_eq!(net.wait_reply(&engine.inbox), int_reply(-errno::EBUSY));
@@ -3274,7 +3316,7 @@ mod tests {
             None,
         ));
         let addr = "192.0.2.1:9".parse().unwrap();
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
 
@@ -3595,7 +3637,7 @@ mod tests {
                     None,
                 ));
                 let addr = "192.0.2.1:9".parse().unwrap();
-                let mut engine = PendingCalls::default();
+                let engine = PendingCalls::default();
                 engine.inbox.lock().unwrap().negotiated = true;
                 let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
                 let called = calls.clone();
@@ -3644,7 +3686,7 @@ mod tests {
             NetworkPolicy::BlockList(BlockList::from_hosts(&["localhost"]).unwrap()),
             None,
         ));
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         let addr = "192.0.2.1:9".parse().unwrap();
         for close in [false, true] {
@@ -3729,7 +3771,7 @@ mod tests {
             2
         );
         net.close(fd).unwrap();
-        let mut engine = PendingCalls::new(inbox);
+        let engine = PendingCalls::new(inbox);
         assert_eq!(
             poll_fn(|cx| engine.poll_batch(cx)).await.unwrap(),
             Wake::Calls
@@ -3745,7 +3787,7 @@ mod tests {
         net.bind(fd, loopback(0)).unwrap();
         assert_eq!(net.poll(&[(fd, POLLIN)], 0).0, 0);
         let peer = std::net::UdpSocket::bind(loopback(0)).unwrap();
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         engine.inbox.lock().unwrap().negotiated = true;
         queue_network(&net, &engine);
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
@@ -3838,7 +3880,7 @@ mod tests {
             net.bind(fd, loopback(0)).unwrap();
             let addr = net.local_addr(fd).unwrap();
             net.poll(&[(fd, POLLIN)], 0);
-            let mut engine = PendingCalls::default();
+            let engine = PendingCalls::default();
             queue_network(&net, &engine);
             let wakes = Arc::new(WakeCount::default());
             let waker = std::task::Waker::from(wakes.clone());
@@ -3904,7 +3946,7 @@ mod tests {
         let fd = udp(&net);
         net.bind(fd, loopback(0)).unwrap();
         net.poll(&[(fd, POLLIN)], 0);
-        let mut engine = PendingCalls::default();
+        let engine = PendingCalls::default();
         queue_network(&net, &engine);
         assert!(poll_fn(|cx| engine.poll_batch(cx)).now_or_never().is_none());
         engine.clear();

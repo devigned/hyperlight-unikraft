@@ -46,6 +46,19 @@ use tracing::{debug, info};
 
 mod async_batch;
 mod async_calls;
+#[cfg(feature = "smp")]
+macro_rules! concurrent_host_fn {
+    ($f:expr) => {
+        hyperlight_host::func::HostFunction::concurrent($f)
+    };
+}
+#[cfg(not(feature = "smp"))]
+macro_rules! concurrent_host_fn {
+    ($f:expr) => {
+        $f
+    };
+}
+pub(crate) use concurrent_host_fn;
 mod cgroup;
 #[cfg(feature = "cpio")]
 pub mod cpio;
@@ -1451,6 +1464,7 @@ pub(crate) struct GuestConfig {
     /// the `net_*` host functions; kept here for the inter-step wait of
     /// the cooperative step model.
     net: Option<Arc<hostnet::Net>>,
+    hostfs: Arc<hostfs::HostFs>,
     /// Events from the guest's last entry, in order; shared with the event
     /// host functions, which push, and drained by [`absorb`](Self::absorb).
     events: Arc<Mutex<Vec<Event>>>,
@@ -1459,7 +1473,8 @@ pub(crate) struct GuestConfig {
     result: Arc<Mutex<Option<Vec<u8>>>>,
     /// The embedder's functions, served through `HostCall`.
     host_functions: HostFunctionTable,
-    async_inbox: Arc<Mutex<async_calls::Inbox>>,
+    async_inbox: Arc<async_calls::InboxMutex>,
+    async_calls: Arc<async_calls::PendingCalls>,
     batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
     halt_failed: std::sync::atomic::AtomicBool,
     /// What those events add up to.
@@ -1500,6 +1515,8 @@ impl GuestConfig {
         let net = network.map(|policy| {
             Arc::new(hostnet::Net::new(policy, listen_ports).with_listen_redirect(listen_redirect))
         });
+        let async_inbox = async_calls::new_shared_inbox();
+        let async_calls = Arc::new(async_calls::PendingCalls::new(async_inbox.clone()));
         Self {
             cmdline,
             scratch_size,
@@ -1510,10 +1527,12 @@ impl GuestConfig {
             env_str: Arc::new(Mutex::new(String::new())),
             resolv_conf: Arc::new(Mutex::new(String::new())),
             net,
+            hostfs: Arc::new(hostfs::HostFs::new()),
             events: Arc::new(Mutex::new(Vec::new())),
             result: Arc::new(Mutex::new(None)),
             host_functions: HostFunctionTable::default(),
-            async_inbox: Arc::default(),
+            async_inbox,
+            async_calls,
             batch_filesystem: Mutex::default(),
             halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
@@ -1933,7 +1952,13 @@ impl GuestConfig {
                 Ok(async_calls::VERSION)
             },
         )?;
-        let filesystem = hostfs::register(target, &self.mounts, &self.profile, &self.async_inbox)?;
+        let filesystem = hostfs::register(
+            &self.hostfs,
+            target,
+            &self.mounts,
+            &self.profile,
+            &self.async_inbox,
+        )?;
         *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
@@ -1959,6 +1984,15 @@ impl GuestConfig {
                 )
                 .map_err(|error| HyperlightError::Error(error.to_string()))
             },
+        )?;
+        let calls = self.async_calls.clone();
+        let prof = self.profile.clone();
+        target.register_host_function(
+            "AsyncHostCallPoll",
+            crate::concurrent_host_fn!(move || -> hyperlight_host::Result<Vec<u8>> {
+                let _profile = prof.host("AsyncHostCallPoll");
+                calls.poll_host_call().map_err(HyperlightError::Error)
+            }),
         )?;
         let events = self.events.clone();
         let prof = self.profile.clone();
@@ -2055,7 +2089,7 @@ impl GuestConfig {
         {
             self.halt_failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            self.async_inbox.lock().unwrap().clear();
+            async_calls::SharedInboxExt::clear_inbox(&*self.async_inbox);
             self.console.finish();
             return Err(Error::Wait(std::io::Error::other(error.to_string())));
         }
@@ -3131,9 +3165,10 @@ impl SandboxBuilder {
                 _ => None,
             }
         };
+        let async_calls = cfg.async_calls.clone();
         let mut app = AppSandbox {
             sandbox,
-            async_calls: async_calls::PendingCalls::new(cfg.async_inbox.clone()),
+            async_calls,
             config: cfg,
             exited,
             pending: None,
@@ -3279,7 +3314,7 @@ pub struct AppSandbox {
     /// clean ([`dirty_bytes`](Self::dirty_bytes)): after the resume entry,
     /// so that what the kernel writes to resume is not the guest's.
     clean_scratch_bytes: u64,
-    async_calls: async_calls::PendingCalls,
+    async_calls: Arc<async_calls::PendingCalls>,
     async_poisoned: bool,
 }
 
@@ -3832,6 +3867,7 @@ impl AppSandbox {
         self.config.scratch_size = recorded.map(mb_to_bytes);
         // The host sockets belong to the guest state just discarded; the
         // restored guest re-creates the ones it holds on its resume entry.
+        self.config.hostfs.reset();
         if let Some(net) = &self.config.net {
             net.reset();
         }

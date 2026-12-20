@@ -34,18 +34,208 @@
 //!   fails with `-EOVERFLOW` rather than break the call.  TODO: page
 //!   `fs_list` so a large directory lists in several calls.
 
+use std::collections::HashMap;
 use std::io::{self, Read, Seek, SeekFrom, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cap_fs_ext::{DirExt, SystemTimeSpec};
 use cap_std::ambient_authority;
-use cap_std::fs::{Dir, OpenOptions};
+use cap_std::fs::{Dir, File as CapFile, OpenOptions, ReadDir as CapReadDir};
 use futures::{FutureExt, future::BoxFuture};
 use hyperlight_host::func::Registerable;
 use tracing::{debug, trace};
 
 use crate::{HOST_CALL_MAX, Mount, errno};
+
+#[cfg_attr(not(test), allow(dead_code))]
+const MAX_OPEN_HANDLES: usize = 1024;
+
+#[derive(Default)]
+struct FsAccounting {
+    open_files: Arc<AtomicUsize>,
+    open_dirs: Arc<AtomicUsize>,
+    in_flight: Arc<AtomicUsize>,
+}
+
+struct CountGuard(Arc<AtomicUsize>);
+
+impl CountGuard {
+    fn new(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(counter.clone())
+    }
+}
+
+impl Drop for CountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// An open guest file or directory handle tracked by [`HostFs`].
+///
+/// Field order drops the OS descriptor before decrementing [`FsAccounting`].
+#[allow(dead_code)]
+enum OpenHandle {
+    File(CapFile, CountGuard),
+    Dir(Box<CapReadDir>, CountGuard),
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+struct HandleTable {
+    entries: HashMap<i32, OpenHandle>,
+    next_fd: i32,
+}
+
+impl Default for HandleTable {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_fd: 3,
+        }
+    }
+}
+
+/// Host filesystem state and open-handle / in-flight quiescence accounting for one sandbox.
+#[derive(Default)]
+pub(crate) struct HostFs {
+    accounting: Arc<FsAccounting>,
+    handles: Mutex<HandleTable>,
+    mounts: RwLock<Arc<Vec<(Backend, bool)>>>,
+    batch: Mutex<Arc<BatchFunctions>>,
+}
+
+impl HostFs {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn batch_functions(&self) -> Arc<BatchFunctions> {
+        self.batch.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// True iff zero guest file handles, zero guest directory handles, and zero
+    /// synchronous or asynchronous `fs_*` operations are currently open or in flight.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn is_quiesced(&self) -> bool {
+        self.accounting.open_files.load(Ordering::Acquire) == 0
+            && self.accounting.open_dirs.load(Ordering::Acquire) == 0
+            && self.accounting.in_flight.load(Ordering::Acquire) == 0
+            && self
+                .handles
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .is_empty()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn insert_handle(&self, handle: OpenHandle) -> Result<i32, i32> {
+        let mut table = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+        if table.entries.len() >= MAX_OPEN_HANDLES {
+            return Err(errno::EMFILE);
+        }
+        let mut fd = table.next_fd;
+        while fd < 3 || table.entries.contains_key(&fd) {
+            fd = fd.wrapping_add(1).max(3);
+        }
+        table.next_fd = fd.wrapping_add(1).max(3);
+        table.entries.insert(fd, handle);
+        Ok(fd)
+    }
+
+    /// Open and retain a guest file handle beneath mount `mount_idx`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_file(
+        &self,
+        mount_idx: i32,
+        path: &str,
+        write: bool,
+        append: bool,
+        create: bool,
+    ) -> Result<i32, i32> {
+        let entries = self
+            .mounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let idx = usize::try_from(mount_idx).map_err(|_| errno::EINVAL)?;
+        let (backend, readonly) = entries.get(idx).ok_or(errno::EINVAL)?;
+        if *readonly && (write || append || create) {
+            return Err(errno::EROFS);
+        }
+        let Some(dir) = &backend.directory else {
+            return Err(errno::EOPNOTSUPP);
+        };
+        let (file, guard) = dir
+            .open_file_handle(path, write, append, create)
+            .map_err(|e| errno::from_io(&e))?;
+        self.insert_handle(OpenHandle::File(file, guard))
+    }
+
+    /// Open and retain a guest directory handle beneath mount `mount_idx`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn open_dir(&self, mount_idx: i32, path: &str) -> Result<i32, i32> {
+        let entries = self
+            .mounts
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let idx = usize::try_from(mount_idx).map_err(|_| errno::EINVAL)?;
+        let (backend, _) = entries.get(idx).ok_or(errno::EINVAL)?;
+        let Some(dir) = &backend.directory else {
+            return Err(errno::EOPNOTSUPP);
+        };
+        let (read_dir, guard) = dir.open_dir_handle(path).map_err(|e| errno::from_io(&e))?;
+        self.insert_handle(OpenHandle::Dir(Box::new(read_dir), guard))
+    }
+
+    /// Close a previously opened guest file or directory handle.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn close(&self, fd: i32) -> Result<(), i32> {
+        let removed = self
+            .handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .remove(&fd);
+        match removed {
+            Some(handle) => {
+                drop(handle);
+                Ok(())
+            }
+            None => Err(errno::EBADF),
+        }
+    }
+
+    /// Drop every open guest file or directory handle (used on 1-vCPU snapshot restore).
+    pub(crate) fn reset(&self) {
+        let dropped = {
+            let mut table = self.handles.lock().unwrap_or_else(|e| e.into_inner());
+            std::mem::take(&mut table.entries)
+        };
+        drop(dropped);
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn open_handle_count(&self) -> usize {
+        self.handles
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries
+            .len()
+    }
+
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub(crate) fn test_in_flight_guard(&self) -> impl std::any::Any + use<> {
+        CountGuard::new(&self.accounting.in_flight)
+    }
+}
 
 pub(crate) type BatchOperation = BoxFuture<'static, io::Result<Vec<u8>>>;
 type PrepareOperation =
@@ -75,7 +265,8 @@ impl Refusal for Vec<u8> {
 
 // Register the same typed implementation three ways. Preparing an
 // operation validates and owns its arguments without accessing the
-// filesystem.
+// filesystem. Under SMP, synchronous and `_try` handlers run concurrently
+// across vCPUs without Hyperlight's per-function lock.
 //
 //   `name`      for a guest thread that cannot wait: polled once, a backend
 //               that is not ready is `EAGAIN`.
@@ -89,8 +280,14 @@ impl Refusal for Vec<u8> {
 macro_rules! register_fs {
     ($target:expr, $batch:expr, $profile:expr, $inbox:expr, $mounts:ident, $name:literal,
      move |$($arg:ident: $ty:ty),* $(,)?| -> hyperlight_host::Result<$ret:ty> $body:block $(,)?) => {{
+        let sync_in_flight = $mounts.accounting.in_flight.clone();
+        let async_in_flight = $mounts.accounting.in_flight.clone();
         let handler = Arc::new(move |immediate, $($arg: $ty),*| {
-            let $mounts = Mounts { entries: $mounts.entries.clone(), immediate };
+            let $mounts = Mounts {
+                entries: $mounts.entries.clone(),
+                accounting: $mounts.accounting.clone(),
+                immediate,
+            };
             async move {
                 let result: hyperlight_host::Result<$ret> = async move { $body }.await;
                 result
@@ -98,16 +295,19 @@ macro_rules! register_fs {
         });
         let immediate = handler.clone();
         let prof = $profile.clone();
-        $target.register_host_function($name, move |$($arg: $ty),*| -> hyperlight_host::Result<$ret> {
+        $target.register_host_function($name, crate::concurrent_host_fn!(move |$($arg: $ty),*| -> hyperlight_host::Result<$ret> {
             let _profile = prof.host($name);
+            let _inflight = CountGuard::new(&sync_in_flight);
             immediate(true, $($arg),*).now_or_never().ok_or_else(|| {
                 hyperlight_host::HyperlightError::Error("immediate filesystem dispatcher yielded".into())
             })?
-        })?;
+        }))?;
         // The reply of a call that may wait: a 0, then the typed result.
         let operation = Arc::new(move |$($arg: $ty),*| -> BatchOperation {
             let handler = handler.clone();
+            let inflight = CountGuard::new(&async_in_flight);
             Box::pin(async move {
+                let _inflight = inflight;
                 let result = handler(false, $($arg),*).await.map_err(io::Error::other)?;
                 let value = hyperlight_host::func::SupportedType::into_value(result);
                 let bytes = match value {
@@ -129,9 +329,8 @@ macro_rules! register_fs {
         let prof = $profile.clone();
         let inbox = $inbox.clone();
         let attempt = operation.clone();
-        $target.register_host_function(concat!($name, "_try"), move |$($arg: $ty),*| -> hyperlight_host::Result<Vec<u8>> {
+        $target.register_host_function(concat!($name, "_try"), crate::concurrent_host_fn!(move |$($arg: $ty),*| -> hyperlight_host::Result<Vec<u8>> {
             let _profile = prof.host(concat!($name, "_try"));
-            let mut operation = attempt($($arg),*);
             // Room for it first: an operation refused once it has run in
             // part would leave the guest an error for work half done.
             if let Err(error) = inbox.lock().unwrap().check_capacity(1) {
@@ -140,11 +339,19 @@ macro_rules! register_fs {
                 reply.extend(<$ret as Refusal>::refusal(-errno::ENOBUFS));
                 return Ok(reply);
             }
+            let mut operation = attempt($($arg),*);
             // The first poll is made here, during the VM entry, and only in
             // a Tokio runtime: a backend may need one to make a timer or a
             // socket, and `submit` enters the guest without. There the
             // operation is left for the driver, as a batched one is.
-            let first = if tokio::runtime::Handle::try_current().is_ok() {
+            // On SMP sandboxes, enter the dedicated reactor runtime so timers
+            // or tasks created during the first poll bind to the live reactor.
+            let reactor_rt = inbox.lock().unwrap().reactor_runtime_handle();
+            let first = if let Some(handle) = reactor_rt {
+                let _enter = handle.enter();
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                operation.as_mut().poll(&mut cx)
+            } else if tokio::runtime::Handle::try_current().is_ok() {
                 let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
                 operation.as_mut().poll(&mut cx)
             } else {
@@ -166,7 +373,7 @@ macro_rules! register_fs {
                         .map_err(hyperlight_host::HyperlightError::Error)
                 }
             }
-        })?;
+        }))?;
         let prof = $profile.clone();
         $batch.insert($name, Arc::new(move |params| {
             let ($($arg,)*) = <($($ty,)*) as hyperlight_host::func::ValueTuple>::from_value(params)?;
@@ -374,15 +581,45 @@ pub type FsFuture<'a, T> = BoxFuture<'a, io::Result<T>>;
 
 /// A host directory, the backend of a mount made with [`Mount::rw`] or
 /// [`Mount::ro`].
-struct DirBackend(Dir);
+struct DirBackend {
+    dir: Dir,
+    accounting: Arc<FsAccounting>,
+}
 
 impl DirBackend {
+    fn open_file_handle(
+        &self,
+        path: &str,
+        write: bool,
+        append: bool,
+        create: bool,
+    ) -> io::Result<(CapFile, CountGuard)> {
+        let guard = CountGuard::new(&self.accounting.open_files);
+        let file = if !write && !append && !create {
+            self.dir.open(path)?
+        } else {
+            let mut opts = OpenOptions::new();
+            opts.read(!append && !write);
+            opts.write(write);
+            opts.append(append);
+            opts.create(create);
+            self.dir.open_with(path, &opts)?
+        };
+        Ok((file, guard))
+    }
+
+    fn open_dir_handle(&self, path: &str) -> io::Result<(CapReadDir, CountGuard)> {
+        let guard = CountGuard::new(&self.accounting.open_dirs);
+        let dir = self.dir.read_dir(beneath(path))?;
+        Ok((dir, guard))
+    }
+
     fn stat(&self, path: &str) -> io::Result<FileStat> {
         // Empty path = stat the mount root itself.
         let m = if path.is_empty() {
-            self.0.dir_metadata()?
+            self.dir.dir_metadata()?
         } else {
-            self.0.metadata(path)?
+            self.dir.metadata(path)?
         };
         let [accessed, modified, changed] = times(&m);
         Ok(FileStat {
@@ -398,7 +635,7 @@ impl DirBackend {
         // TODO: the protocol is stateless, so every chunk (here and in
         // write) reopens the file; a handle-based open/read/close would
         // make a large transfer one open.
-        let mut file = self.0.open(path)?;
+        let (mut file, _guard) = self.open_file_handle(path, false, false, false)?;
         if offset > 0 {
             file.seek(SeekFrom::Start(offset))?;
         }
@@ -407,14 +644,12 @@ impl DirBackend {
 
     fn write(&self, path: &str, offset: Option<u64>, data: &[u8]) -> io::Result<()> {
         match offset {
-            None => self
-                .0
-                .open_with(path, OpenOptions::new().append(true).create(true))?
-                .write_all(data),
+            None => {
+                let (mut f, _guard) = self.open_file_handle(path, false, true, true)?;
+                f.write_all(data)
+            }
             Some(offset) => {
-                let mut f = self
-                    .0
-                    .open_with(path, OpenOptions::new().write(true).create(true))?;
+                let (mut f, _guard) = self.open_file_handle(path, true, false, true)?;
                 if offset > 0 {
                     f.seek(SeekFrom::Start(offset))?;
                 }
@@ -424,7 +659,7 @@ impl DirBackend {
     }
 
     fn create_dir(&self, path: &str) -> io::Result<()> {
-        self.0.create_dir(path)
+        self.dir.create_dir(path)
     }
 
     fn remove(&self, path: &str) -> io::Result<()> {
@@ -432,19 +667,17 @@ impl DirBackend {
         // TODO: removes a file or an empty directory alike; POSIX unlink
         // refuses a directory with EISDIR and rmdir a file with ENOTDIR,
         // which needs the call to say which it is.
-        self.0
+        self.dir
             .remove_file(path)
-            .or_else(|_| self.0.remove_dir(path))
+            .or_else(|_| self.dir.remove_dir(path))
     }
 
     fn truncate(&self, path: &str, len: u64) -> io::Result<()> {
-        self.0
-            .open_with(path, OpenOptions::new().write(true))?
-            .set_len(len)
+        let (f, _guard) = self.open_file_handle(path, true, false, false)?;
+        f.set_len(len)
     }
 
     fn list(&self, path: &str) -> io::Result<Vec<DirEntry>> {
-        let path = if path.is_empty() { "." } else { path };
         // TODO: an entry that cannot be read is skipped and a non-UTF-8
         // name is decoded lossily, neither reported to the guest.
         let mut entries = Vec::new();
@@ -452,7 +685,8 @@ impl DirBackend {
         // reply holds, which it refuses with EOVERFLOW, rather than read
         // (and keep, on the host) a directory of any size first.
         let mut size = LIST_HDR;
-        for entry in self.0.read_dir(path)?.flatten() {
+        let (read_dir, _guard) = self.open_dir_handle(path)?;
+        for entry in read_dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
             size += LIST_ENTRY_HDR + name.len();
             entries.push(DirEntry {
@@ -467,40 +701,40 @@ impl DirBackend {
     }
 
     fn rename(&self, from: &str, to: &str) -> io::Result<()> {
-        self.0.rename(from, &self.0, to)
+        self.dir.rename(from, &self.dir, to)
     }
 
     fn symlink(&self, link: &str, target: &str) -> io::Result<()> {
         #[cfg(unix)]
-        return self.0.symlink(target, link);
+        return self.dir.symlink(target, link);
         #[cfg(windows)]
         return self
-            .0
+            .dir
             .symlink_file(target, link)
-            .or_else(|_| self.0.symlink_dir(target, link));
+            .or_else(|_| self.dir.symlink_dir(target, link));
     }
 
     fn read_link(&self, path: &str) -> io::Result<String> {
-        Ok(self.0.read_link(path)?.to_string_lossy().into_owned())
+        Ok(self.dir.read_link(path)?.to_string_lossy().into_owned())
     }
 
     fn hard_link(&self, src: &str, dst: &str) -> io::Result<()> {
-        self.0.hard_link(src, &self.0, dst)
+        self.dir.hard_link(src, &self.dir, dst)
     }
 
     fn chmod(&self, path: &str, mode: u32) -> io::Result<()> {
         #[cfg(unix)]
         {
             use cap_std::fs::PermissionsExt;
-            self.0
+            self.dir
                 .set_permissions(beneath(path), cap_std::fs::Permissions::from_mode(mode))
         }
         #[cfg(windows)]
         {
             // On Windows only the readonly bit matters.
-            let mut perms = self.0.metadata(beneath(path))?.permissions();
+            let mut perms = self.dir.metadata(beneath(path))?.permissions();
             perms.set_readonly(mode & 0o222 == 0);
-            self.0.set_permissions(beneath(path), perms)
+            self.dir.set_permissions(beneath(path), perms)
         }
     }
 
@@ -513,7 +747,7 @@ impl DirBackend {
         let spec = |t: Option<SystemTime>| {
             t.map(|t| SystemTimeSpec::Absolute(cap_std::time::SystemTime::from_std(t)))
         };
-        self.0
+        self.dir
             .set_times(beneath(path), spec(accessed), spec(modified))
     }
 }
@@ -538,7 +772,10 @@ impl AsyncDirBackend {
         operation: impl FnOnce(&DirBackend) -> io::Result<T> + Send + 'static,
     ) -> io::Result<T> {
         let directory = self.directory.clone();
-        let mut job = BlockingOperation(tokio::task::spawn_blocking(move || operation(&directory)));
+        let mut job = BlockingOperation(tokio::task::spawn_blocking(move || {
+            let _worker_op = CountGuard::new(&directory.accounting.in_flight);
+            operation(&directory)
+        }));
         (&mut job.0).await.map_err(io::Error::other)?
     }
 }
@@ -603,17 +840,20 @@ impl FsBackend for AsyncDirBackend {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 struct Backend {
     asynchronous: Arc<dyn FsBackend>,
     immediate: Arc<dyn FsBackend>,
+    directory: Option<Arc<DirBackend>>,
 }
 
 /// The backend serving `mount`: its own, or its host directory's.
-fn open_backend(mount: &Mount) -> crate::Result<Backend> {
+fn open_backend(mount: &Mount, accounting: &Arc<FsAccounting>) -> crate::Result<Backend> {
     if let Some(backend) = &mount.backend {
         return Ok(Backend {
             asynchronous: backend.clone(),
             immediate: backend.clone(),
+            directory: None,
         });
     }
     let d = Dir::open_ambient_dir(&mount.host_path, ambient_authority()).map_err(|source| {
@@ -623,22 +863,27 @@ fn open_backend(mount: &Mount) -> crate::Result<Backend> {
             source,
         }
     })?;
-    let directory = Arc::new(DirBackend(d));
+    let directory = Arc::new(DirBackend {
+        dir: d,
+        accounting: accounting.clone(),
+    });
     Ok(Backend {
         asynchronous: Arc::new(AsyncDirBackend {
             directory: directory.clone(),
             immediate: false,
         }),
         immediate: Arc::new(AsyncDirBackend {
-            directory,
+            directory: directory.clone(),
             immediate: true,
         }),
+        directory: Some(directory),
     })
 }
 
 /// The mounts a guest's `fs_*` calls name by index.
 struct Mounts {
     entries: Arc<Vec<(Backend, bool)>>,
+    accounting: Arc<FsAccounting>,
     immediate: bool,
 }
 
@@ -753,15 +998,17 @@ impl Guarded<'_> {
 /// functions are still registered and answer `EINVAL` for any index, so
 /// a restore offers every host function the snapshot's guest can call.
 pub(crate) fn register(
+    hostfs: &Arc<HostFs>,
     target: &mut impl Registerable,
     mounts: &[Mount],
     profile: &std::sync::Arc<crate::profile::Profile>,
-    inbox: &Arc<std::sync::Mutex<crate::async_calls::Inbox>>,
+    inbox: &Arc<crate::async_calls::InboxMutex>,
 ) -> crate::Result<Arc<BatchFunctions>> {
+    let accounting = hostfs.accounting.clone();
     let mut batch = BatchFunctions::new();
     let mut opened = Vec::with_capacity(mounts.len());
     for (i, m) in mounts.iter().enumerate() {
-        opened.push((open_backend(m)?, m.readonly));
+        opened.push((open_backend(m, &accounting)?, m.readonly));
         debug!(
             idx = i,
             host = %m.host_path.display(),
@@ -771,8 +1018,11 @@ pub(crate) fn register(
             "hostfs: opened mount",
         );
     }
+    let entries = Arc::new(opened);
+    *hostfs.mounts.write().unwrap_or_else(|e| e.into_inner()) = entries.clone();
     let mounts = Arc::new(Mounts {
-        entries: Arc::new(opened),
+        entries,
+        accounting,
         immediate: false,
     });
 
@@ -1191,7 +1441,9 @@ pub(crate) fn register(
         );
     }
 
-    Ok(Arc::new(batch))
+    let batch = Arc::new(batch);
+    *hostfs.batch.lock().unwrap_or_else(|e| e.into_inner()) = batch.clone();
+    Ok(batch)
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -1331,9 +1583,10 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let backend = AsyncDirBackend {
-            directory: Arc::new(DirBackend(
-                Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap(),
-            )),
+            directory: Arc::new(DirBackend {
+                dir: Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap(),
+                accounting: Arc::default(),
+            }),
             immediate: true,
         };
         let guarded = Guarded {
@@ -1367,7 +1620,10 @@ mod tests {
         for i in 0..2000 {
             std::fs::write(dir.path().join(format!("{i:0100}")), "").unwrap();
         }
-        let backend = DirBackend(Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap());
+        let backend = DirBackend {
+            dir: Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap(),
+            accounting: Arc::default(),
+        };
         let listed = backend.list("").unwrap();
         let size: usize = LIST_HDR
             + listed
@@ -1380,5 +1636,204 @@ mod tests {
             listed.len(),
             HOST_CALL_MAX.saturating_sub(LIST_HDR) / 103 + 1
         );
+    }
+
+    #[tokio::test]
+    async fn hostfs_quiescence_tracks_open_files_dirs_and_inflight_operations() {
+        use hyperlight_common::flatbuffer_wrappers::function_types::{Value, smallvec};
+        use hyperlight_host::HostFunctions;
+
+        struct PendingStatBackend;
+        impl FsBackend for PendingStatBackend {
+            fn stat<'a>(&'a self, _path: &'a str) -> FsFuture<'a, FileStat> {
+                Box::pin(std::future::pending())
+            }
+            fn read<'a>(&'a self, _: &'a str, _: u64, _: &'a mut [u8]) -> FsFuture<'a, usize> {
+                Box::pin(std::future::pending())
+            }
+            fn write<'a>(&'a self, _: &'a str, _: Option<u64>, _: &'a [u8]) -> FsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn create_dir<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn remove<'a>(&'a self, _: &'a str) -> FsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn truncate<'a>(&'a self, _: &'a str, _: u64) -> FsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+            fn list<'a>(&'a self, _: &'a str) -> FsFuture<'a, Vec<DirEntry>> {
+                Box::pin(std::future::pending())
+            }
+            fn rename<'a>(&'a self, _: &'a str, _: &'a str) -> FsFuture<'a, ()> {
+                Box::pin(std::future::pending())
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("alpha.txt"), b"hello").unwrap();
+        std::fs::create_dir(dir.path().join("sub")).unwrap();
+
+        let hostfs = Arc::new(HostFs::new());
+        assert!(hostfs.is_quiesced());
+        let inbox = Arc::new(std::sync::Mutex::new(crate::async_calls::Inbox::default()));
+        inbox.lock().unwrap().negotiated = true;
+        let mut hf = HostFunctions::default();
+        let batch = register(
+            &hostfs,
+            &mut hf,
+            &[
+                Mount::rw(dir.path(), "/mnt/rw"),
+                Mount::ro(dir.path(), "/mnt/ro"),
+                Mount::backend(Arc::new(PendingStatBackend), "/mnt/pending", false),
+            ],
+            &crate::profile::Profile::new(),
+            &inbox,
+        )
+        .unwrap();
+        assert!(hostfs.is_quiesced());
+
+        // Read-only mount rejects writable handle open without leaking accounting.
+        assert_eq!(
+            hostfs.open_file(1, "alpha.txt", true, false, false),
+            Err(errno::EROFS)
+        );
+        assert!(hostfs.is_quiesced());
+
+        // File handle open -> unquiesced -> closed -> quiesced.
+        let ffd = hostfs
+            .open_file(0, "alpha.txt", false, false, false)
+            .unwrap();
+        assert!(!hostfs.is_quiesced());
+        assert_eq!(hostfs.close(ffd + 99), Err(errno::EBADF));
+        assert!(!hostfs.is_quiesced());
+        hostfs.close(ffd).unwrap();
+        assert!(hostfs.is_quiesced());
+
+        // Directory handle open -> unquiesced -> closed -> quiesced.
+        let dfd = hostfs.open_dir(0, "sub").unwrap();
+        assert!(!hostfs.is_quiesced());
+        hostfs.close(dfd).unwrap();
+        assert!(hostfs.is_quiesced());
+
+        // Prepared asynchronous batch operation holds in_flight until completed or dropped.
+        let op =
+            batch["fs_stat"](smallvec![Value::Int(0), Value::String("alpha.txt".into())]).unwrap();
+        assert!(!hostfs.is_quiesced());
+        let reply = op.await.unwrap();
+        assert_eq!(reply[0], 0);
+        assert!(hostfs.is_quiesced());
+
+        let dropped_op =
+            batch["fs_list"](smallvec![Value::Int(0), Value::String(String::new())]).unwrap();
+        assert!(!hostfs.is_quiesced());
+        drop(dropped_op);
+        assert!(hostfs.is_quiesced());
+
+        // `<name>_try` on a pending backend mount also keeps `in_flight > 0` while queued in `inbox`.
+        type TryFn = Box<
+            dyn Fn(
+                    hyperlight_host::func::Values,
+                ) -> hyperlight_host::Result<hyperlight_host::func::Value>
+                + Send
+                + Sync,
+        >;
+        #[derive(Default)]
+        struct TestCalls(std::collections::HashMap<String, TryFn>);
+        impl Registerable for TestCalls {
+            fn register_host_function<Args, Output>(
+                &mut self,
+                name: &str,
+                hf: impl Into<hyperlight_host::func::HostFunction<Output, Args>>,
+            ) -> hyperlight_host::Result<()>
+            where
+                Args: hyperlight_host::func::ValueTuple,
+                Output: hyperlight_host::func::ValueTuple,
+            {
+                let hf = hf.into();
+                self.0.insert(
+                    name.to_string(),
+                    Box::new(move |args| {
+                        let mut out = hf.call(Args::from_value(args)?)?.into_value();
+                        Ok(out.pop().expect("single return value"))
+                    }),
+                );
+                Ok(())
+            }
+        }
+        let mut calls = TestCalls::default();
+        register(
+            &hostfs,
+            &mut calls,
+            &[Mount::backend(
+                Arc::new(PendingStatBackend),
+                "/mnt/pending",
+                false,
+            )],
+            &crate::profile::Profile::new(),
+            &inbox,
+        )
+        .unwrap();
+        let Value::VecBytes(try_reply) =
+            calls.0["fs_stat_try"](smallvec![Value::Int(0), Value::String("x".into()),]).unwrap()
+        else {
+            panic!("fs_stat_try must return VecBytes");
+        };
+        assert_eq!(try_reply[0], 2);
+        let id = u64::from_le_bytes(try_reply[1..9].try_into().unwrap());
+        assert!(!hostfs.is_quiesced());
+        crate::async_calls::SharedInboxExt::cancel_id(&*inbox, id);
+        assert!(hostfs.is_quiesced());
+    }
+
+    #[tokio::test]
+    async fn aborted_async_dir_backend_op_stays_unquiesced_until_worker_exits() {
+        let dir = tempfile::tempdir().unwrap();
+        let hostfs = Arc::new(HostFs::new());
+        let backend = AsyncDirBackend {
+            directory: Arc::new(DirBackend {
+                dir: Dir::open_ambient_dir(dir.path(), ambient_authority()).unwrap(),
+                accounting: hostfs.accounting.clone(),
+            }),
+            immediate: false,
+        };
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let mut fut = Box::pin(backend.run(move |_| {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            done_tx.send(()).unwrap();
+            Ok(())
+        }));
+
+        // Drive the future until the spawn_blocking worker is actively running.
+        tokio::select! {
+            _ = &mut fut => panic!("worker completed before release"),
+            _ = tokio::task::spawn_blocking(move || started_rx.recv().unwrap()) => {}
+        }
+        assert!(!hostfs.is_quiesced());
+
+        // Aborting/dropping the outer future cannot stop the running OS thread:
+        // HostFs must remain unquiesced until the blocking closure actually exits.
+        drop(fut);
+        assert!(
+            !hostfs.is_quiesced(),
+            "running spawn_blocking worker must keep HostFs unquiesced after outer future abort"
+        );
+
+        release_tx.send(()).unwrap();
+        tokio::task::spawn_blocking(move || done_rx.recv().unwrap())
+            .await
+            .unwrap();
+        // Yield briefly for _worker_op Drop right after done_tx.send(()).
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while !hostfs.is_quiesced() && std::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+        }
+        assert!(hostfs.is_quiesced());
     }
 }
