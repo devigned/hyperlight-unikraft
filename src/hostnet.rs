@@ -1994,11 +1994,8 @@ pub(crate) enum SocketRequest {
 }
 
 impl SocketRequest {
-    fn decode(
-        name: &str,
-        params: Vec<hyperlight_host::func::ParameterValue>,
-    ) -> anyhow::Result<Self> {
-        use hyperlight_host::func::ParameterTuple;
+    fn decode(name: &str, params: hyperlight_host::func::Values) -> anyhow::Result<Self> {
+        use hyperlight_host::func::ValueTuple;
         Ok(match name {
             "net_socket" => {
                 let (family, ty, proto) = <(i32, i32, i32)>::from_value(params)?;
@@ -2170,9 +2167,9 @@ impl AsyncRequest {
 
     pub(crate) fn decode(
         name: &str,
-        params: Vec<hyperlight_common::flatbuffer_wrappers::function_types::ParameterValue>,
+        params: hyperlight_common::flatbuffer_wrappers::function_types::Values,
     ) -> anyhow::Result<Self> {
-        use hyperlight_common::flatbuffer_wrappers::function_types::ParameterValue as P;
+        use hyperlight_common::flatbuffer_wrappers::function_types::Value as P;
         if !name.ends_with("_async") {
             return SocketRequest::decode(name, params).map(Self::Socket);
         }
@@ -2760,13 +2757,16 @@ mod tests {
 
     #[test]
     fn batched_socket_arguments_are_validated_before_execution() {
-        use hyperlight_host::func::ParameterValue as P;
+        use hyperlight_common::flatbuffer_wrappers::function_types::{Value as P, smallvec};
         for (name, params) in [
-            ("net_socket", vec![P::Int(AF_INET), P::Int(SOCK_STREAM)]),
-            ("net_accept", vec![P::String("3".into())]),
-            ("net_recvfrom", vec![P::Int(3), P::Int(10), P::Int(1)]),
-            ("net_close", vec![P::String("3".into())]),
-            ("net_poll", vec![P::VecBytes(vec![]), P::Int(1)]),
+            (
+                "net_socket",
+                smallvec![P::Int(AF_INET), P::Int(SOCK_STREAM)],
+            ),
+            ("net_accept", smallvec![P::String("3".into())]),
+            ("net_recvfrom", smallvec![P::Int(3), P::Int(10), P::Int(1)]),
+            ("net_close", smallvec![P::String("3".into())]),
+            ("net_poll", smallvec![P::VecBytes(vec![]), P::Int(1)]),
         ] {
             assert!(SocketRequest::decode(name, params).is_err(), "{name}");
         }

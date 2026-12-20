@@ -75,7 +75,7 @@ static inline const char *fc_extract(const uint8_t *fc, size_t len,
 	size_t n = 0, found_len = 0, external = 0;
 	const char *s, *found = NULL;
 	const uint8_t *p;
-	uint64_t count, i, tag, bytes;
+	uint64_t ret_count, count, i, tag, bytes;
 
 	s = fc_string(&r, &n);
 	if (index == SIZE_MAX) {
@@ -83,8 +83,15 @@ static inline const char *fc_extract(const uint8_t *fc, size_t len,
 		found_len = n;
 	}
 	p = fc_take(&r, 1);
-	if (!p || *p != 0 || fc_uint(&r, 32) > 10)
+	if (!p || *p != 0)
 		return NULL;
+	ret_count = fc_uint(&r, 32);
+	if (r.failed || ret_count > 32)
+		return NULL;
+	for (i = 0; i < ret_count; i++) {
+		if (fc_uint(&r, 32) >= 10 || r.failed)
+			return NULL;
+	}
 	count = fc_uint(&r, 64);
 	if (r.failed || count > len - r.pos)
 		return NULL;
@@ -112,7 +119,7 @@ static inline const char *fc_extract(const uint8_t *fc, size_t len,
 			if (!p || *p > 1)
 				return NULL;
 			break;
-		case 9:
+		case 8:
 			bytes = fc_uint(&r, 64);
 			p = fc_take(&r, 1);
 			if (!p || *p > 1 || bytes > len - external)

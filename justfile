@@ -106,24 +106,24 @@ native_kernel_bin := native_kernel_dir / "helloworld-native_hyperlight-x86_64"
 
 # Build the Unikraft elfloader kernel from submodule sources, for one
 # architecture (x86_64, arm64) or, by default, all of them.
-# Uses Docker for reproducible builds — the same binary on every machine.
-# Requires: Docker, and the kernel submodules (git submodule update --init).
+# Uses Docker or Podman ($CONTAINER_ENGINE when set) for reproducible builds.
+# Requires: Docker or Podman, and the kernel submodules (git submodule update --init).
 [unix]
 build-kernel arch="all":
     #!/usr/bin/env bash
     set -euo pipefail
     arches="{{ if arch == "all" { kernel_arches } else { arch } }}"
     for a in $arches; do
-        echo "==> Building the $a kernel inside Docker (reproducible toolchain)..."
-        just _kernel-docker "$a"
+        echo "==> Building the $a kernel inside container (reproducible toolchain)..."
+        just _kernel-docker "$a" 1v
         cp "{{kernel_build}}/elfloader_hyperlight-$a" "{{kernel_dir}}/elfloader_hyperlight-$a"
         echo "==> Kernel built: {{kernel_dir}}/elfloader_hyperlight-$a"
-        echo "    sha256: $(sha256sum "{{kernel_dir}}/elfloader_hyperlight-$a" | cut -d' ' -f1)"
+        echo "    sha256: $(just _sha256 "{{kernel_dir}}/elfloader_hyperlight-$a")"
     done
 
 [windows]
 build-kernel arch="all":
-    @Write-Error "build-kernel needs Docker on Linux. Build there (just build-kernel) and commit kernel/elfloader_hyperlight-*."; exit 1
+    @Write-Error "build-kernel needs Docker/Podman on Unix. Build there (just build-kernel) and commit kernel/elfloader_hyperlight-*."; exit 1
 
 # Verify the committed kernel binaries match a fresh build (one
 # architecture, or by default all of them).
@@ -140,9 +140,9 @@ verify-kernel arch="all":
     fi
     rc=0
     for a in $arches; do
-        committed="$(sha256sum "{{kernel_dir}}/elfloader_hyperlight-$a" | cut -d' ' -f1)"
-        just _kernel-docker "$a" > /dev/null 2>&1
-        fresh="$(sha256sum "{{kernel_build}}/elfloader_hyperlight-$a" | cut -d' ' -f1)"
+        committed="$(just _sha256 "{{kernel_dir}}/elfloader_hyperlight-$a")"
+        just _kernel-docker "$a" 1v > /dev/null 2>&1
+        fresh="$(just _sha256 "{{kernel_build}}/elfloader_hyperlight-$a")"
         if [ "$committed" = "$fresh" ]; then
             echo "✓ $a kernel binary matches source (sha256: $committed)"
         else
@@ -157,15 +157,122 @@ verify-kernel arch="all":
 
 [windows]
 verify-kernel arch="all":
-    @Write-Error "verify-kernel needs Docker on Linux; run it there."; exit 1
+    @Write-Error "verify-kernel needs Docker/Podman on Unix; run it there."; exit 1
 
-# Build the elfloader kernel for one architecture into kernel/.build, in the
-# builder image, at fixed container paths so the binary is deterministic.
-# arm64 is cross-compiled, with defconfig-elfloader.arm64 on top of the
-# shared defconfig.
+# Build the Unikraft SMP elfloader kernel from submodule sources into
+# kernel/.build/elfloader_hyperlight-smp-<arch> (gitignored; automatically
+# discovered by build.rs under `--features smp-embedded-guest`), for one
+# architecture (x86_64, arm64) or, by default, all of them.
+[unix]
+build-smp-kernel arch="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    arches="{{ if arch == "all" { kernel_arches } else { arch } }}"
+    for a in $arches; do
+        echo "==> Building the $a SMP kernel inside container (reproducible toolchain)..."
+        just _kernel-docker "$a" smp
+        cp "{{kernel_build}}/elfloader_hyperlight-$a" "{{kernel_build}}/elfloader_hyperlight-smp-$a"
+        cp "{{kernel_build}}/elfloader_hyperlight-$a.dbg" "{{kernel_build}}/elfloader_hyperlight-smp-$a.dbg"
+        echo "==> SMP kernel built: {{kernel_build}}/elfloader_hyperlight-smp-$a"
+        echo "    sha256: $(just _sha256 "{{kernel_build}}/elfloader_hyperlight-smp-$a")"
+    done
+
+[windows]
+build-smp-kernel arch="all":
+    @Write-Error "build-smp-kernel needs Docker/Podman on Unix. Build there (just build-smp-kernel) and copy kernel/.build/elfloader_hyperlight-smp-x86_64 here."; exit 1
+
+# Verify that a fresh build of defconfig-elfloader.smp* reproduces the pinned
+# digests in src/smp_guest_pin.rs (one architecture, or by default all of them),
+# staging kernel/.build/elfloader_hyperlight-smp-<arch> on match.
+[unix]
+verify-smp-kernel arch="all":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    arches="{{ if arch == "all" { kernel_arches } else { arch } }}"
+    if [ ! -f "{{kernel_dir}}/unikraft/Makefile" ]; then
+        echo "error: kernel submodules not initialised" >&2
+        echo "run: git submodule update --init --recursive" >&2
+        exit 1
+    fi
+    rc=0
+    for a in $arches; do
+        case "$a" in
+            x86_64) sym="SMP_CPL0_ELF_SHA256" ;;
+            arm64)  sym="SMP_ARM64_ELF_SHA256" ;;
+            *) echo "error: unknown kernel architecture '$a' (want: {{kernel_arches}})" >&2
+               exit 1 ;;
+        esac
+        pinned="$(awk -v s="$sym" '$0 ~ "pub const " s { getline; gsub(/[^0-9a-f]/, ""); print; exit }' "{{root_dir}}/src/smp_guest_pin.rs")"
+        just _kernel-docker "$a" smp > /dev/null 2>&1
+        fresh="$(just _sha256 "{{kernel_build}}/elfloader_hyperlight-$a")"
+        if [ "$pinned" = "$fresh" ]; then
+            cp "{{kernel_build}}/elfloader_hyperlight-$a" "{{kernel_build}}/elfloader_hyperlight-smp-$a"
+            cp "{{kernel_build}}/elfloader_hyperlight-$a.dbg" "{{kernel_build}}/elfloader_hyperlight-smp-$a.dbg"
+            echo "✓ $a SMP kernel binary matches src/smp_guest_pin.rs (sha256: $pinned)"
+        else
+            echo "✗ $a SMP kernel binary does NOT match src/smp_guest_pin.rs" >&2
+            echo "  pinned: $pinned" >&2
+            echo "  fresh:  $fresh" >&2
+            rc=1
+        fi
+    done
+    exit $rc
+
+[windows]
+verify-smp-kernel arch="all":
+    @Write-Error "verify-smp-kernel needs Docker/Podman on Unix; run it there."; exit 1
+
+# Resolve container CLI ($CONTAINER_ENGINE when set, else running docker, else podman).
 [private]
 [unix]
-_kernel-docker arch:
+_container-engine:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if [ -n "${CONTAINER_ENGINE:-}" ]; then
+        echo "$CONTAINER_ENGINE"
+    elif command -v docker >/dev/null 2>&1 && docker info >/dev/null 2>&1; then
+        echo docker
+    elif command -v podman >/dev/null 2>&1; then
+        echo podman
+    elif [ -x /opt/homebrew/bin/podman ]; then
+        echo /opt/homebrew/bin/podman
+    elif [ -x /opt/podman/bin/podman ]; then
+        echo /opt/podman/bin/podman
+    else
+        echo docker
+    fi
+
+# Whether container root differs from the invoking host user (false in rootless
+# Podman/Docker user namespaces, where chown $HOST_UID shifts to a subuid).
+[private]
+[unix]
+_container-needs-chown engine:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if "{{engine}}" info --format '{{{{.Host.Security.Rootless}}}}' 2>/dev/null | grep -qx true; then
+        echo 0
+    else
+        echo 1
+    fi
+
+# Portable SHA-256 digest helper across Linux (sha256sum) and macOS (shasum).
+[private]
+[unix]
+_sha256 file:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum "{{file}}" | awk '{print $1}'
+    else
+        shasum -a 256 "{{file}}" | awk '{print $1}'
+    fi
+
+# Build the elfloader kernel for one architecture and flavor ("1v" or "smp")
+# into kernel/.build inside the reproducible linux/amd64 builder image at fixed
+# container paths so the output ELF is bit-for-bit deterministic.
+[private]
+[unix]
+_kernel-docker arch flavor="1v":
     #!/usr/bin/env bash
     set -euo pipefail
 
@@ -174,24 +281,38 @@ _kernel-docker arch:
         echo "run: git submodule update --init --recursive" >&2
         exit 1
     fi
+    case "{{flavor}}" in
+        1v)  base_cfg="{{root_dir}}/defconfig-elfloader"
+             arm64_cfg="{{root_dir}}/defconfig-elfloader.arm64" ;;
+        smp) base_cfg="{{root_dir}}/defconfig-elfloader.smp"
+             arm64_cfg="{{root_dir}}/defconfig-elfloader.smp.arm64" ;;
+        *) echo "error: unknown kernel flavor '{{flavor}}' (want: 1v smp)" >&2
+           exit 1 ;;
+    esac
     # The builder is amd64 everywhere: the committed binaries are built
     # there, and verify-kernel must reproduce them on an arm64 host too.
     case "{{arch}}" in
         x86_64) cross=""; overlay=() ;;
         arm64)  cross="CROSS_COMPILE=aarch64-linux-gnu-"
-                overlay=(-v "{{root_dir}}/defconfig-elfloader.arm64:/defconfig-overlay:ro") ;;
+                overlay=(-v "$arm64_cfg:/defconfig-overlay:ro") ;;
         *) echo "error: unknown kernel architecture '{{arch}}' (want: {{kernel_arches}})" >&2
            exit 1 ;;
     esac
 
-    docker build -q --platform linux/amd64 -t hluk-kernel-builder \
+    engine="$(just _container-engine)"
+    needs_chown="$(just _container-needs-chown "$engine")"
+    stash="$(mktemp -d)"
+    trap 'rm -rf "$stash"' EXIT
+    cp -f "{{kernel_build}}"/elfloader_hyperlight-smp-* "$stash"/ 2>/dev/null || true
+
+    "$engine" build -q --platform linux/amd64 -t hluk-kernel-builder \
         -f "{{kernel_dir}}/Dockerfile.build" "{{kernel_dir}}/" > /dev/null
 
-    docker run --rm --platform linux/amd64 \
+    "$engine" run --rm --platform linux/amd64 \
         -v "{{kernel_dir}}:/kernel" \
-        -v "{{root_dir}}/defconfig-elfloader:/defconfig-elfloader:ro" \
+        -v "$base_cfg:/defconfig-elfloader:ro" \
         ${overlay[@]+"${overlay[@]}"} \
-        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e NEEDS_CHOWN="$needs_chown" \
         -e CROSS="$cross" \
         hluk-kernel-builder bash -c '
             set -euo pipefail
@@ -205,14 +326,16 @@ _kernel-docker arch:
             yes "" 2>/dev/null | make $CROSS WITH_LWIP=n olddefconfig || true
             make $CROSS WITH_LWIP=n -j$(nproc)
             cd ..
-            chown -R "$HOST_UID:$HOST_GID" .build
+            [ "$NEEDS_CHOWN" = 0 ] || chown -R "$HOST_UID:$HOST_GID" .build 2>/dev/null || true
             rm -f app-elfloader/.config app-elfloader/.config.old
             rm -f app-elfloader/workdir/unikraft app-elfloader/workdir/libs/libelf app-elfloader/workdir/build
             rmdir app-elfloader/workdir/libs app-elfloader/workdir 2>/dev/null || true
         '
 
+    cp -f "$stash"/elfloader_hyperlight-smp-* "{{kernel_build}}"/ 2>/dev/null || true
+
 # Build the native test-fixture kernel from source, reproducibly, in the same
-# Docker toolchain as the elfloader kernel.  Sources live in the fixture dir;
+# container toolchain as the elfloader kernel.  Sources live in the fixture dir;
 # the app is built at fixed container paths so the binary is deterministic.
 [unix]
 build-native-kernel:
@@ -225,15 +348,17 @@ build-native-kernel:
         exit 1
     fi
 
+    engine="$(just _container-engine)"
+    needs_chown="$(just _container-needs-chown "$engine")"
     echo "==> Building kernel builder image..."
-    docker build -q --platform linux/amd64 -t hluk-kernel-builder \
+    "$engine" build -q --platform linux/amd64 -t hluk-kernel-builder \
         -f "{{kernel_dir}}/Dockerfile.build" "{{kernel_dir}}/"
 
-    echo "==> Building native kernel inside Docker (reproducible toolchain)..."
-    docker run --rm --platform linux/amd64 \
+    echo "==> Building native kernel inside container (reproducible toolchain)..."
+    "$engine" run --rm --platform linux/amd64 \
         -v "{{kernel_dir}}:/kernel" \
         -v "{{native_kernel_dir}}:/napp" \
-        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e NEEDS_CHOWN="$needs_chown" \
         hluk-kernel-builder bash -c '
             set -euo pipefail
             rm -rf /build
@@ -243,22 +368,22 @@ build-native-kernel:
             yes "" 2>/dev/null | make -C /kernel/unikraft A=/build/app olddefconfig || true
             make -C /kernel/unikraft A=/build/app -j$(nproc)
             cp /build/app/build/helloworld-native_hyperlight-x86_64 /napp/helloworld-native_hyperlight-x86_64
-            chown "$HOST_UID:$HOST_GID" /napp/helloworld-native_hyperlight-x86_64
+            [ "$NEEDS_CHOWN" = 0 ] || chown "$HOST_UID:$HOST_GID" /napp/helloworld-native_hyperlight-x86_64 2>/dev/null || true
         '
 
     echo "==> Native kernel built: {{native_kernel_bin}}"
-    echo "    sha256: $(sha256sum "{{native_kernel_bin}}" | cut -d' ' -f1)"
+    echo "    sha256: $(just _sha256 "{{native_kernel_bin}}")"
 
 [windows]
 build-native-kernel:
-    @Write-Error "build-native-kernel needs Docker on Linux. Build there and commit the fixture binary."; exit 1
+    @Write-Error "build-native-kernel needs Docker/Podman on Unix. Build there and commit the fixture binary."; exit 1
 
 # Verify the committed native fixture kernel matches a fresh reproducible build.
 [unix]
 verify-native-kernel:
     #!/usr/bin/env bash
     set -euo pipefail
-    committed="$(sha256sum "{{native_kernel_bin}}" | cut -d' ' -f1)"
+    committed="$(just _sha256 "{{native_kernel_bin}}")"
 
     if [ ! -f "{{kernel_dir}}/unikraft/Makefile" ]; then
         echo "error: kernel submodules not initialised" >&2
@@ -266,13 +391,15 @@ verify-native-kernel:
         exit 1
     fi
 
-    docker build -q --platform linux/amd64 -t hluk-kernel-builder \
-        -f "{{kernel_dir}}/Dockerfile.build" "{{kernel_dir}}/"
+    engine="$(just _container-engine)"
+    needs_chown="$(just _container-needs-chown "$engine")"
+    "$engine" build -q --platform linux/amd64 -t hluk-kernel-builder \
+        -f "{{kernel_dir}}/Dockerfile.build" "{{kernel_dir}}/" > /dev/null
 
-    docker run --rm --platform linux/amd64 \
+    "$engine" run --rm --platform linux/amd64 \
         -v "{{kernel_dir}}:/kernel" \
         -v "{{native_kernel_dir}}:/napp" \
-        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" \
+        -e HOST_UID="$(id -u)" -e HOST_GID="$(id -g)" -e NEEDS_CHOWN="$needs_chown" \
         hluk-kernel-builder bash -c '
             set -euo pipefail
             rm -rf /build
@@ -282,10 +409,10 @@ verify-native-kernel:
             yes "" 2>/dev/null | make -C /kernel/unikraft A=/build/app olddefconfig > /dev/null 2>&1 || true
             make -C /kernel/unikraft A=/build/app -j$(nproc) > /dev/null 2>&1
             cp /build/app/build/helloworld-native_hyperlight-x86_64 /napp/.native-verify.bin
-            chown "$HOST_UID:$HOST_GID" /napp/.native-verify.bin
+            [ "$NEEDS_CHOWN" = 0 ] || chown "$HOST_UID:$HOST_GID" /napp/.native-verify.bin 2>/dev/null || true
         '
 
-    fresh="$(sha256sum "{{native_kernel_dir}}/.native-verify.bin" | cut -d' ' -f1)"
+    fresh="$(just _sha256 "{{native_kernel_dir}}/.native-verify.bin")"
     rm -f "{{native_kernel_dir}}/.native-verify.bin"
     if [ "$committed" = "$fresh" ]; then
         echo "✓ Native kernel binary matches source (sha256: $committed)"

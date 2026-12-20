@@ -1944,7 +1944,7 @@ impl GuestConfig {
     /// halts; see [`absorb`](Self::absorb) for how the events reduce.
     fn enter<Args>(&self, sandbox: &mut Sandbox, name: &str, args: Args) -> Result<Yield>
     where
-        Args: hyperlight_host::func::ParameterTuple,
+        Args: hyperlight_host::func::ValueTuple,
     {
         // An entry starts with an empty inbox: a previous one that failed
         // in the hypervisor may have left events behind.

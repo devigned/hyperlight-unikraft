@@ -11,8 +11,17 @@ impl<'a> Call<'a> {
     pub fn parse(buf: &'a [u8]) -> Option<Self> {
         let mut reader = Reader(buf);
         let name = reader.string()?;
-        if reader.take(1)? != [0] || reader.uint(32)? > 10 {
+        if reader.take(1)? != [0] {
             return None;
+        }
+        let ret_count = reader.uint(32)?;
+        if ret_count > 32 {
+            return None;
+        }
+        for _ in 0..ret_count {
+            if reader.uint(32)? >= 10 {
+                return None;
+            }
         }
         let count = usize::try_from(reader.uint(64)?).ok()?;
         if count > reader.0.len() {
@@ -45,7 +54,7 @@ impl<'a> Call<'a> {
                     }
                     None
                 }
-                9 => {
+                8 => {
                     external = external.checked_add(usize::try_from(reader.uint(64)?).ok()?)?;
                     if reader.take(1)?[0] > 1 {
                         return None;

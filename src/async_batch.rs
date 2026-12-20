@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use hyperlight_common::flatbuffer_wrappers::{
     ExternalValueSource,
     function_call::{FunctionCall, FunctionCallType},
-    function_types::{Bytes, ParameterValue, ReturnType},
+    function_types::{Bytes, Value, ValueType},
 };
+use hyperlight_common::stream::{DEFAULT_WINDOW, Mux, Side};
 
 use crate::{HostFunctionTable, async_calls, hostconsole, hostfs, hostnet};
 
@@ -72,16 +73,21 @@ fn decode(mut bytes: &[u8], filesystem: &hostfs::BatchFunctions) -> anyhow::Resu
         );
         let (record, rest) = bytes.split_at(length);
         bytes = rest;
-        let call = FunctionCall::decode(&record[..control], &mut External(&record[control..]))?;
+        let mut mux = Mux::new(Side::Host, DEFAULT_WINDOW);
+        let call = FunctionCall::decode(
+            &record[..control],
+            &mut External(&record[control..]),
+            &mut mux,
+        )?;
         anyhow::ensure!(
             call.function_call_type() == FunctionCallType::Host
-                && call.expected_return_type == ReturnType::VecBytes,
+                && call.return_types.as_slice() == [ValueType::VecBytes],
             "invalid batch call type"
         );
-        let params = call.parameters.unwrap_or_default();
+        let params = call.parameters;
         let request = if call.function_name == "HostCall" {
             match params.as_slice() {
-                [ParameterValue::String(name), ParameterValue::VecBytes(args)] => {
+                [Value::String(name), Value::VecBytes(args)] => {
                     Request::Host(name.clone(), args.clone())
                 }
                 _ => anyhow::bail!("invalid batch HostCall arguments"),
@@ -93,7 +99,7 @@ fn decode(mut bytes: &[u8], filesystem: &hostfs::BatchFunctions) -> anyhow::Resu
             Request::Console(hostconsole::Request::decode(&call.function_name, params)?)
         } else if call.function_name == "GetRandomBytes" {
             match params.as_slice() {
-                [ParameterValue::ULong(len)] if (1..=crate::RANDOM_BYTES_MAX).contains(len) => {
+                [Value::ULong(len)] if (1..=crate::RANDOM_BYTES_MAX).contains(len) => {
                     Request::Entropy(*len as usize)
                 }
                 _ => anyhow::bail!("invalid entropy request length"),
@@ -288,7 +294,6 @@ pub(crate) fn submit(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use hyperlight_common::transport::{EncodedMessage, ExternalValues, MsgKind};
 
     #[test]
     fn halt_report_validates_lengths_flags_and_submission_ids() {
@@ -331,24 +336,31 @@ mod tests {
         assert!(HaltReport::decode(&bytes).is_err());
     }
 
-    fn record_with_params(name: &str, params: Vec<ParameterValue>) -> Vec<u8> {
+    fn record_with_params(name: &str, params: Vec<Value>) -> Vec<u8> {
+        use hyperlight_common::flatbuffer_wrappers::function_types::Values;
+        use hyperlight_common::transport::PendingMessage;
+
         let call = FunctionCall::new(
             name.into(),
-            Some(params),
+            Values::from_vec(params),
             FunctionCallType::Host,
-            ReturnType::VecBytes,
+            &[ValueType::VecBytes],
         );
-        let mut control = Vec::new();
-        let mut external = ExternalValues::new();
-        let control = call.encode(&mut control, &mut external).unwrap();
-        let message = EncodedMessage::new(MsgKind::Request, 1, control, external).unwrap();
-        let payload: Vec<_> = control
+        let mut mux = Mux::new(Side::Guest, DEFAULT_WINDOW);
+        let mut buffer = Vec::new();
+        let pending = PendingMessage::new_call(call, 1, &mut mux).unwrap();
+        let message = pending.encode(&mut buffer).unwrap();
+        let control_len = message.control().len();
+        let payload: Vec<_> = message
+            .control()
             .iter()
             .copied()
             .chain(message.external_chunks().flatten().copied())
             .collect();
+        drop(message);
+        let _ = pending.settle(Ok(()));
         let mut record = (payload.len() as u32).to_le_bytes().to_vec();
-        record.extend_from_slice(&(control.len() as u32).to_le_bytes());
+        record.extend_from_slice(&(control_len as u32).to_le_bytes());
         record.extend_from_slice(&payload);
         record
     }
@@ -479,10 +491,7 @@ mod tests {
         let request = || {
             record_with_params(
                 "HostCall",
-                vec![
-                    ParameterValue::String("sync".into()),
-                    ParameterValue::VecBytes(vec![]),
-                ],
+                vec![Value::String("sync".into()), Value::VecBytes(vec![])],
             )
         };
         let ids = submit(
@@ -593,9 +602,9 @@ mod tests {
         engine.inbox.lock().unwrap().negotiated = true;
         let requests = batch(
             vec![
-                record_with_params("ConsoleIsTerminal", vec![ParameterValue::Int(1)]),
-                record_with_params("GetRandomBytes", vec![ParameterValue::ULong(256)]),
-                record_with_params("GetRandomBytes", vec![ParameterValue::ULong(256)]),
+                record_with_params("ConsoleIsTerminal", vec![Value::Int(1)]),
+                record_with_params("GetRandomBytes", vec![Value::ULong(256)]),
+                record_with_params("GetRandomBytes", vec![Value::ULong(256)]),
             ],
             &[],
         );
@@ -636,7 +645,7 @@ mod tests {
             assert_eq!(replies[id][0], crate::HOST_CALL_OK);
         }
         assert_ne!(replies[&ids[1]], replies[&ids[2]]);
-        for params in [vec![], vec![ParameterValue::ULong(4097)]] {
+        for params in [vec![], vec![Value::ULong(4097)]] {
             assert!(
                 decode(
                     &batch(vec![record_with_params("GetRandomBytes", params)], &[]),

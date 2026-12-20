@@ -8,7 +8,7 @@
 //!
 //! A guest's host call reaches Hyperlight as a Postcard message, which
 //! hyperlight-common decodes (and Hyperlight's own fuzz targets fuzz) into
-//! the function's name and a list of [`ParameterValue`]s.  Hyperlight
+//! the function's name and a list of [`Value`]s.  Hyperlight
 //! then looks the function up by name and converts the list to the
 //! function's parameter types, refusing a list of the wrong length or
 //! types.  [`HostCalls::call`] starts from that list and does the same,
@@ -20,10 +20,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use hyperlight_host::func::{
-    HostFunction, ParameterTuple, ParameterType, ParameterValue, Registerable, ReturnValue,
-    SupportedReturnType,
-};
+use hyperlight_host::func::{HostFunction, Registerable, Value, ValueTuple, ValueType, Values};
 use hyperlight_host::new_error;
 
 use crate::{
@@ -38,11 +35,11 @@ pub const HOST_CALL_MAX: usize = crate::HOST_CALL_MAX;
 /// The most bytes `fs_read_bytes` reads in one call.
 pub const FS_CHUNK: usize = hostfs::CHUNK;
 
-type Call = dyn Fn(Vec<ParameterValue>) -> hyperlight_host::Result<ReturnValue> + Send + Sync;
+type Call = dyn Fn(Values) -> hyperlight_host::Result<Values> + Send + Sync;
 
 /// A registered host function: what Hyperlight's own registry keeps.
 struct Entry {
-    parameter_types: &'static [ParameterType],
+    parameter_types: &'static [ValueType],
     call: Box<Call>,
 }
 
@@ -55,19 +52,19 @@ pub struct HostCalls {
 }
 
 impl Registerable for HostCalls {
-    fn register_host_function<Args: ParameterTuple, Output: SupportedReturnType>(
+    fn register_host_function<Args: ValueTuple, Output: ValueTuple>(
         &mut self,
         name: &str,
         hf: impl Into<HostFunction<Output, Args>>,
     ) -> hyperlight_host::Result<()> {
         let hf = hf.into();
-        let call = move |args: Vec<ParameterValue>| -> hyperlight_host::Result<ReturnValue> {
+        let call = move |args: Values| -> hyperlight_host::Result<Values> {
             Ok(hf.call(Args::from_value(args)?)?.into_value())
         };
         self.functions.insert(
             name.to_string(),
             Entry {
-                parameter_types: Args::TYPE,
+                parameter_types: Args::TYPES,
                 call: Box::new(call),
             },
         );
@@ -112,24 +109,27 @@ impl HostCalls {
     }
 
     /// The parameter types of host function `name`.
-    pub fn parameter_types(&self, name: &str) -> Option<&'static [ParameterType]> {
+    pub fn parameter_types(&self, name: &str) -> Option<&'static [ValueType]> {
         self.functions.get(name).map(|e| e.parameter_types)
     }
 
     /// Call host function `name` with `args`, as Hyperlight calls it for
     /// a guest: an unknown name, or arguments of the wrong number or types,
     /// is an error, before any handler runs.
-    pub fn call(
-        &self,
-        name: &str,
-        args: Vec<ParameterValue>,
-    ) -> hyperlight_host::Result<ReturnValue> {
+    pub fn call(&self, name: &str, args: Vec<Value>) -> hyperlight_host::Result<Value> {
         let entry = self
             .functions
             .get(name)
             .ok_or_else(|| new_error!("no host function {name}"))?;
         let _runtime = self.runtime.enter();
-        (entry.call)(args)
+        let mut out = (entry.call)(Values::from_vec(args))?;
+        if out.len() != 1 {
+            return Err(new_error!(
+                "host function {name} returned {} values, expected 1",
+                out.len()
+            ));
+        }
+        Ok(out.pop().unwrap())
     }
 
     /// The wait between two entries of the cooperative step model, which
@@ -140,8 +140,7 @@ impl HostCalls {
             let reply = self
                 .call("net_wait_async", vec![])
                 .map_err(std::io::Error::other)?;
-            if !matches!(reply, ReturnValue::VecBytes(ref bytes) if bytes.len() == 9 && bytes[0] == 2)
-            {
+            if !matches!(reply, Value::VecBytes(ref bytes) if bytes.len() == 9 && bytes[0] == 2) {
                 return Err(std::io::Error::other(format!(
                     "network wait submission failed: {reply:?}"
                 )));
@@ -212,7 +211,7 @@ pub fn allows(policy: &NetworkPolicy, addr: &SocketAddr, udp: bool) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ParameterValue::{Int, String as Text, VecBytes};
+    use Value::{Int, String as Text, VecBytes};
 
     #[test]
     fn incompatible_async_initialization_cannot_enable_submissions() {
@@ -230,7 +229,7 @@ mod tests {
         config.register(&mut calls).unwrap();
         assert!(
             calls
-                .call("AsyncHostCallInit", vec![ParameterValue::ULong(0)])
+                .call("AsyncHostCallInit", vec![Value::ULong(0)])
                 .is_err()
         );
         assert!(
@@ -242,7 +241,7 @@ mod tests {
                 .is_err()
         );
         calls
-            .call("AsyncHostCallInit", vec![ParameterValue::ULong(1)])
+            .call("AsyncHostCallInit", vec![Value::ULong(1)])
             .unwrap();
         assert!(config.async_inbox.lock().unwrap().check_capacity(1).is_ok());
     }
@@ -250,7 +249,7 @@ mod tests {
     #[test]
     fn network_wait_drives_readiness_and_reset_cancels_pending_work() {
         let calls = HostCalls::new(&[], Some(NetworkPolicy::AllowAll), None).unwrap();
-        let ReturnValue::Int(fd) = calls
+        let Value::Int(fd) = calls
             .call("net_socket", vec![Int(2), Int(2), Int(0)])
             .unwrap()
         else {
@@ -264,10 +263,9 @@ mod tests {
                     vec![Int(fd), Int(2), Text("127.0.0.1".into()), Int(0)]
                 )
                 .unwrap(),
-            ReturnValue::Int(0)
+            Value::Int(0)
         );
-        let ReturnValue::VecBytes(addr) = calls.call("net_getsockname", vec![Int(fd)]).unwrap()
-        else {
+        let Value::VecBytes(addr) = calls.call("net_getsockname", vec![Int(fd)]).unwrap() else {
             panic!("socket did not return an address");
         };
         let port = u16::from_le_bytes(addr[8..10].try_into().unwrap());

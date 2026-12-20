@@ -4,11 +4,25 @@
 //! What the fuzz targets share: the checks every host function's reply
 //! must pass, and calls of any shape, as a guest can make them.
 
-use hyperlight_common::flatbuffer_wrappers::function_types::{
-    ParameterType, ParameterValue, ReturnValue,
-};
+use hyperlight_common::flatbuffer_wrappers::function_types::{Value, ValueType};
 use hyperlight_unikraft::fuzzing::{HOST_CALL_MAX, HostCalls};
 use libfuzzer_sys::arbitrary::{self, Arbitrary};
+
+fn clone_value(v: &Value) -> Value {
+    match v {
+        Value::Int(x) => Value::Int(*x),
+        Value::UInt(x) => Value::UInt(*x),
+        Value::Long(x) => Value::Long(*x),
+        Value::ULong(x) => Value::ULong(*x),
+        Value::Float(x) => Value::Float(*x),
+        Value::Double(x) => Value::Double(*x),
+        Value::String(s) => Value::String(s.clone()),
+        Value::Bool(b) => Value::Bool(*b),
+        Value::VecBytes(b) => Value::VecBytes(b.clone()),
+        Value::ByteChunks(c) => Value::ByteChunks(c.clone()),
+        Value::StreamReader(_) => unreachable!("Arbitrary never constructs StreamReader"),
+    }
+}
 
 /// Linux's errno values run from 1 (`EPERM`) to 133 (`EHWPOISON`).
 fn is_errno(code: i32) -> bool {
@@ -55,16 +69,17 @@ pub fn check_error_reply(name: &str, reply: &[u8], status: i32) {
 
 /// Call host function `name` with arguments of its own types, which must
 /// succeed.
-pub fn call(calls: &HostCalls, name: &str, args: Vec<ParameterValue>) -> ReturnValue {
+pub fn call(calls: &HostCalls, name: &str, args: &[Value]) -> Value {
+    let args: Vec<Value> = args.iter().map(clone_value).collect();
     calls
         .call(name, args)
         .unwrap_or_else(|e| panic!("{name}: a call of its own types failed: {e}"))
 }
 
 /// The `i32` an `i32` host function returned.
-pub fn int(name: &str, value: ReturnValue) -> i32 {
+pub fn int(name: &str, value: Value) -> i32 {
     match value {
-        ReturnValue::Int(v) => {
+        Value::Int(v) => {
             check_status(name, v);
             v
         }
@@ -73,9 +88,9 @@ pub fn int(name: &str, value: ReturnValue) -> i32 {
 }
 
 /// The bytes a `Vec<u8>` host function returned.
-pub fn bytes(name: &str, value: ReturnValue) -> Vec<u8> {
+pub fn bytes(name: &str, value: Value) -> Vec<u8> {
     match value {
-        ReturnValue::VecBytes(v) => v,
+        Value::VecBytes(v) => v,
         other => panic!("{name}: returned {other:?}, not bytes"),
     }
 }
@@ -87,7 +102,7 @@ pub struct RawCall {
     /// One of the host functions, by its place among their sorted names, or
     /// a name of no host function.
     function: Result<u8, String>,
-    args: Vec<ParameterValue>,
+    args: Vec<Value>,
 }
 
 impl RawCall {
@@ -96,7 +111,7 @@ impl RawCall {
     /// succeeds, as the host functions answer every failure with an errno.
     /// Checks transport replies directly. Immediate async replies are
     /// normalized to their synchronous operation for the target's checks.
-    pub fn call(self, calls: &HostCalls) -> Option<(String, Vec<ParameterValue>, ReturnValue)> {
+    pub fn call(self, calls: &HostCalls) -> Option<(String, Vec<Value>, Value)> {
         let name = match self.function {
             Ok(i) => {
                 let mut names: Vec<&str> = calls.names().collect();
@@ -113,11 +128,12 @@ impl RawCall {
             Some(plain) if plain.starts_with("fs_") => plain.to_string(),
             _ => name,
         };
-        let types: Vec<ParameterType> = self.args.iter().map(ParameterType::from).collect();
+        let types: Vec<ValueType> = self.args.iter().map(ValueType::from).collect();
         let fits = calls
             .parameter_types(&name)
             .is_some_and(|expected| expected == types.as_slice());
-        match calls.call(&name, self.args.clone()) {
+        let call_args: Vec<Value> = self.args.iter().map(clone_value).collect();
+        match calls.call(&name, call_args) {
             Ok(reply) => {
                 assert!(
                     fits,
@@ -134,7 +150,7 @@ impl RawCall {
                                 Some((
                                     name.strip_suffix("_async").unwrap().to_string(),
                                     self.args,
-                                    ReturnValue::Int(status),
+                                    Value::Int(status),
                                 ))
                             }
                             [2, id @ ..] if id.len() == 8 => {
@@ -175,7 +191,7 @@ mod tests {
         let calls = HostCalls::new(&[], None, None).unwrap();
         let (name, _, reply) = RawCall {
             function: Err("net_send_async".into()),
-            args: vec![ParameterValue::Int(-1), ParameterValue::VecBytes(vec![])],
+            args: vec![Value::Int(-1), Value::VecBytes(vec![])],
         }
         .call(&calls)
         .unwrap();

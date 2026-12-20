@@ -48,11 +48,8 @@ use tracing::{debug, trace};
 use crate::{HOST_CALL_MAX, Mount, errno};
 
 pub(crate) type BatchOperation = BoxFuture<'static, io::Result<Vec<u8>>>;
-type PrepareOperation = Arc<
-    dyn Fn(Vec<hyperlight_host::func::ParameterValue>) -> anyhow::Result<BatchOperation>
-        + Send
-        + Sync,
->;
+type PrepareOperation =
+    Arc<dyn Fn(hyperlight_host::func::Values) -> anyhow::Result<BatchOperation> + Send + Sync>;
 pub(crate) type BatchFunctions = std::collections::BTreeMap<&'static str, PrepareOperation>;
 
 /// What a filesystem function answers when it could not be run at all: its
@@ -112,10 +109,10 @@ macro_rules! register_fs {
             let handler = handler.clone();
             Box::pin(async move {
                 let result = handler(false, $($arg),*).await.map_err(io::Error::other)?;
-                let value = hyperlight_host::func::SupportedReturnType::into_value(result);
+                let value = hyperlight_host::func::SupportedType::into_value(result);
                 let bytes = match value {
-                    hyperlight_host::func::ReturnValue::Int(value) => value.to_le_bytes().to_vec(),
-                    hyperlight_host::func::ReturnValue::VecBytes(bytes) => bytes,
+                    hyperlight_host::func::Value::Int(value) => value.to_le_bytes().to_vec(),
+                    hyperlight_host::func::Value::VecBytes(bytes) => bytes,
                     _ => return Err(io::Error::other("invalid filesystem return type")),
                 };
                 let mut reply = vec![0];
@@ -172,7 +169,7 @@ macro_rules! register_fs {
         })?;
         let prof = $profile.clone();
         $batch.insert($name, Arc::new(move |params| {
-            let ($($arg,)*) = <($($ty,)*) as hyperlight_host::func::ParameterTuple>::from_value(params)?;
+            let ($($arg,)*) = <($($ty,)*) as hyperlight_host::func::ValueTuple>::from_value(params)?;
             let mut operation = operation($($arg),*);
             let prof = prof.clone();
             Ok(Box::pin(std::future::poll_fn(move |cx| {

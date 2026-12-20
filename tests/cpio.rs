@@ -51,8 +51,11 @@ async fn the_library_finds_the_driver_in_the_result() {
     })
     .await;
     assert!(
-        log.iter()
-            .any(|l| l.contains("/usr/local/bin/hl_nodedriver: Image format not recognized")),
+        log.iter().any(|l| {
+            l.contains(
+                "/usr/local/bin/hl_nodedriver: Failed to load ELF /usr/local/bin/hl_nodedriver: -8",
+            )
+        }),
         "the kernel did not try our driver: {log:#?}"
     );
 }
