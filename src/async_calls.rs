@@ -363,6 +363,7 @@ pub(crate) trait SharedInboxExt {
     #[cfg(test)]
     fn cancel_id(&self, id: u64);
     fn cancel_batch(&self, count: usize, cancelled: &[u64]) -> Result<(), String>;
+    #[allow(dead_code)]
     fn clear_inbox(&self);
     fn retire_in_flight_step(&self);
 }
@@ -450,7 +451,6 @@ impl PendingCalls {
         self.inbox.lock().unwrap().active_waker = waker;
     }
 
-    #[allow(dead_code)]
     pub fn take_error(&self) -> Option<std::io::Error> {
         let mut inbox = self.inbox.lock().unwrap();
         if !inbox.ready_queue.is_empty() || !inbox.staged_ids.is_empty() {
@@ -801,7 +801,6 @@ impl PendingCalls {
     }
 }
 
-#[allow(dead_code)]
 enum ReactorJob {
     Parked,
     WaitBatch {
@@ -837,7 +836,6 @@ struct ReactorShared {
 /// Runs on its own OS thread so synchronous `sandbox.call("step")` entries on
 /// caller `current_thread` Tokio runtimes never starve background polling, and
 /// keeps one stable `tokio::runtime::Id` across inter-step and intra-step waits.
-#[allow(dead_code)]
 pub(crate) struct SmpReactor {
     shared: Arc<ReactorShared>,
     net: Arc<crate::hostnet::Net>,
@@ -846,7 +844,6 @@ pub(crate) struct SmpReactor {
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
-#[allow(dead_code)]
 pub(crate) struct SmpReactorGuard<'a> {
     reactor: &'a SmpReactor,
     seq: u64,
@@ -860,7 +857,6 @@ impl Drop for SmpReactorGuard<'_> {
     }
 }
 
-#[allow(dead_code)]
 impl SmpReactor {
     #[allow(dead_code)]
     pub fn new(calls: Arc<PendingCalls>) -> std::io::Result<Self> {

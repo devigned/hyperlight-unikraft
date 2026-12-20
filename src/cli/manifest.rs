@@ -85,6 +85,8 @@ pub struct Run {
     /// leaves; without it, the size the runtime image is tested with (see
     /// [`Manifest::tested_scratch_mb`]).
     pub scratch_mb: Option<ScratchArg>,
+    /// Number of vCPUs (`hluk run --cpus`); 1 when absent.
+    pub cpus: Option<u32>,
     /// `HOST:GUEST[:ro]` entries; a relative host path is relative to the
     /// manifest.
     #[serde(default)]
@@ -398,6 +400,14 @@ mod tests {
         assert!(m.mounts().unwrap().is_empty());
         assert!(matches!(m.network().unwrap(), (None, None)));
         assert!(!m.needs_build());
+    }
+
+    #[test]
+    fn cpus_default_to_unset_and_parse() {
+        assert_eq!(with_dir(MINIMAL).run.cpus, None);
+        let m =
+            with_dir(&MINIMAL.replace("script = \"main.py\"", "script = \"main.py\"\ncpus = 4"));
+        assert_eq!(m.run.cpus, Some(4));
     }
 
     #[test]

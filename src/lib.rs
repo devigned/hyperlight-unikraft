@@ -25,7 +25,7 @@
 
 use std::fmt::Write as _;
 use std::fs::File;
-use std::io::{Read as _, Seek, SeekFrom};
+use std::io::{Read as _, Seek};
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -39,8 +39,186 @@ use hyperlight_host::{
     sandbox::snapshot::{OciTag, SnapshotOptions},
 };
 
-// Re-export snapshot types so dependents don't need hyperlight-host directly.
-pub use hyperlight_host::{HostFunctions, sandbox::snapshot::Snapshot};
+// Re-export snapshot, stopped-machine move, and SMP exit counter / initrd types so dependents don't need hyperlight-host directly.
+#[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
+pub use hyperlight_host::SealedHvfSmpInitrd;
+#[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+pub use hyperlight_host::SealedKvmSmpInitrd;
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub use hyperlight_host::SealedMshvSmpInitrd;
+#[cfg(all(feature = "smp", target_os = "windows", target_arch = "x86_64"))]
+pub use hyperlight_host::SealedWhpSmpInitrd;
+/// Host-sealed SMP initrd handle for this target's SMP backend
+/// (`SealedKvmSmpInitrd` on default Linux x86-64 builds; runtime MSHV/KVM
+/// wrapper under `--features mshv`; `SealedWhpSmpInitrd` on Windows x86-64;
+/// `SealedHvfSmpInitrd` on macOS Apple Silicon).
+#[cfg(all(
+    feature = "smp",
+    not(feature = "mshv"),
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+pub type SealedSmpInitrd = SealedKvmSmpInitrd;
+/// Host-sealed SMP initrd handle for this target's SMP backend
+/// (`SealedWhpSmpInitrd` on Windows x86-64).
+#[cfg(all(feature = "smp", target_os = "windows", target_arch = "x86_64"))]
+pub type SealedSmpInitrd = SealedWhpSmpInitrd;
+/// Host-sealed SMP initrd handle for this target's SMP backend
+/// (`SealedHvfSmpInitrd` on macOS Apple Silicon).
+#[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
+pub type SealedSmpInitrd = SealedHvfSmpInitrd;
+pub use hyperlight_host::{HostFunctions, KvmSmpExitStats, sandbox::snapshot::Snapshot};
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+fn linux_mshv_active() -> bool {
+    static ACTIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ACTIVE.get_or_init(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open("/dev/mshv")
+            .is_ok()
+            || (Path::new("/dev/mshv").exists() && !Path::new("/dev/kvm").exists())
+    })
+}
+
+/// Host-sealed SMP initrd handle for Linux x86-64 builds with `mshv` enabled,
+/// dispatching at runtime between [`SealedMshvSmpInitrd`] (`/dev/mshv`) and
+/// [`SealedKvmSmpInitrd`] (`/dev/kvm`).
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+#[derive(Clone, Debug)]
+pub enum SealedSmpInitrd {
+    /// Sealed archive for `/dev/mshv`.
+    Mshv(SealedMshvSmpInitrd),
+    /// Sealed archive for `/dev/kvm`.
+    Kvm(SealedKvmSmpInitrd),
+}
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+const _: () = {
+    fn assert_traits<T: Clone + Send + Sync + std::fmt::Debug>() {}
+    let _ = assert_traits::<SealedSmpInitrd>;
+};
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl SealedSmpInitrd {
+    /// Seal `bytes` once into an immutable page-padded backing and cache its SHA-256 digest.
+    pub fn new(bytes: &[u8]) -> hyperlight_host::Result<Self> {
+        if linux_mshv_active() {
+            SealedMshvSmpInitrd::new(bytes).map(Self::Mshv)
+        } else {
+            SealedKvmSmpInitrd::new(bytes).map(Self::Kvm)
+        }
+    }
+
+    /// Stream `path` into an immutable page-padded backing without buffering the archive on the heap.
+    pub fn from_file(path: impl AsRef<Path>) -> hyperlight_host::Result<Self> {
+        if linux_mshv_active() {
+            SealedMshvSmpInitrd::from_file(path).map(Self::Mshv)
+        } else {
+            SealedKvmSmpInitrd::from_file(path).map(Self::Kvm)
+        }
+    }
+
+    /// Unpadded archive byte length supplied by the caller.
+    pub const fn orig_len(&self) -> usize {
+        match self {
+            Self::Mshv(s) => s.orig_len(),
+            Self::Kvm(s) => s.orig_len(),
+        }
+    }
+
+    /// Page-aligned mapping byte length exposed to the guest.
+    pub fn padded_len(&self) -> usize {
+        match self {
+            Self::Mshv(s) => s.padded_len(),
+            Self::Kvm(s) => s.padded_len(),
+        }
+    }
+
+    /// SHA-256 digest of the zero-padded `padded_len` bytes.
+    pub const fn padded_sha256(&self) -> [u8; 32] {
+        match self {
+            Self::Mshv(s) => s.padded_sha256(),
+            Self::Kvm(s) => s.padded_sha256(),
+        }
+    }
+}
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl From<SealedMshvSmpInitrd> for SealedSmpInitrd {
+    fn from(initrd: SealedMshvSmpInitrd) -> Self {
+        Self::Mshv(initrd)
+    }
+}
+
+#[cfg(all(
+    feature = "smp",
+    feature = "mshv",
+    target_os = "linux",
+    target_arch = "x86_64"
+))]
+impl From<SealedKvmSmpInitrd> for SealedSmpInitrd {
+    fn from(initrd: SealedKvmSmpInitrd) -> Self {
+        Self::Kvm(initrd)
+    }
+}
+
+#[allow(dead_code)]
+fn kvm_stopped_move_supported() -> bool {
+    #[cfg(all(
+        feature = "smp",
+        feature = "mshv",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        !linux_mshv_active()
+    }
+    #[cfg(all(
+        feature = "smp",
+        not(feature = "mshv"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        true
+    }
+    #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
+    {
+        false
+    }
+}
 
 use tracing::{debug, info};
 
@@ -59,6 +237,7 @@ macro_rules! concurrent_host_fn {
     };
 }
 pub(crate) use concurrent_host_fn;
+
 mod cgroup;
 #[cfg(feature = "cpio")]
 pub mod cpio;
@@ -188,6 +367,10 @@ pub enum Error {
          kernel/initrd/entry/scratch_mb do not apply to from_snapshot"
     )]
     SnapshotSettings,
+    /// The requested vCPU count cannot be honoured; nothing falls back to
+    /// one vCPU.
+    #[error("cannot run with {requested} vCPUs: {reason}")]
+    Vcpus { requested: u32, reason: String },
     /// A name given to [`SandboxBuilder::host_function`] cannot be one:
     /// empty (it asks for the list of functions) or with a line break
     /// (the list has one name per line).
@@ -259,7 +442,7 @@ const HOST_CALL_ERR: u8 = 1;
 /// (the quickjs driver builds its `host:` modules from it).
 fn dispatch_host_call(
     table: &HostFunctionTable,
-    inbox: &Mutex<async_calls::Inbox>,
+    inbox: &async_calls::InboxMutex,
     name: &str,
     args: &[u8],
 ) -> Vec<u8> {
@@ -336,6 +519,28 @@ fn encode_host_reply(name: &str, reply: std::result::Result<String, String>) -> 
 /// architecture: a guest runs on the host CPU.
 #[cfg(target_arch = "x86_64")]
 static KERNEL: &[u8] = include_bytes!("../kernel/elfloader_hyperlight-x86_64");
+
+/// The SMP guest `--smp-cpl0` / `--smp-elf` boots, embedded by `build.rs`
+/// from a local input checked against the target's pinned SHA-256 and size
+/// ([`SMP_CPL0_ELF_SHA256`] on Linux/Windows x86-64; [`SMP_ARM64_ELF_SHA256`]
+/// on macOS Apple Silicon).
+#[cfg(all(
+    feature = "smp-embedded-guest",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+static SMP_CPL0_ELF: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/smp-cpl0.elf"));
+
+mod smp_guest_pin {
+    include!("smp_guest_pin.rs");
+}
+pub use smp_guest_pin::{
+    SMP_ARM64_ELF_SHA256, SMP_ARM64_ELF_SIZE, SMP_CPL0_ELF_SHA256, SMP_CPL0_ELF_SIZE,
+};
+
 #[cfg(target_arch = "aarch64")]
 static KERNEL: &[u8] = include_bytes!("../kernel/elfloader_hyperlight-arm64");
 
@@ -438,7 +643,7 @@ pub fn runtime_scratch_mb(runtime: &str) -> Option<usize> {
 /// [`SandboxBuilder::boot`] uses it when
 /// [`scratch_mb`](SandboxBuilder::scratch_mb) was not called.
 pub fn default_scratch_mb(initrd: &Path) -> usize {
-    let scan = scan_cpio(initrd);
+    let scan = scan_cpio_with(initrd, true);
     // A runtime marker takes priority: images that share a driver binary
     // (agent and python-shell both use hl_pywarmdriver) write it so the
     // right scratch size is chosen without --scratch-mb.
@@ -678,6 +883,272 @@ impl GuestOutput {
             }
         }
     }
+}
+
+/// The most vCPUs Hyperlight accepts in any configuration.
+pub const MAX_VCPUS: u32 = 64;
+
+/// The most vCPUs the Linux x86-64 KVM SMP backend runs.
+pub const KVM_SMP_MAX_VCPUS: u32 = 8;
+
+/// The most vCPUs the macOS Apple Silicon HVF SMP backend runs.
+pub const HVF_SMP_MAX_VCPUS: u32 = 8;
+
+/// The most vCPUs the SMP backends (Linux x86-64 KVM and macOS Apple Silicon HVF) run.
+pub const SMP_MAX_VCPUS: u32 = 8;
+
+/// How long one SMP guest entry may run unless
+/// [`SandboxBuilder::smp_timeout`] says otherwise.
+pub const DEFAULT_SMP_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn vcpus_error(requested: u32, reason: impl Into<String>) -> Error {
+    Error::Vcpus {
+        requested,
+        reason: reason.into(),
+    }
+}
+
+/// Whether this build can run `count` vCPUs at all, as
+/// [`SandboxBuilder::boot`] checks first, for a caller that wants the
+/// refusal before it prepares anything else.  The settings the count also
+/// depends on (initrd, scratch, snapshot) are checked at boot.
+pub fn check_vcpus(count: u32) -> Result<()> {
+    validate_vcpus(count, false, false, None, None)
+}
+
+/// Refuse a snapshot operation on a multi-vCPU guest, before anything is
+/// changed: SMP guests have no clone resume, so a capture, restore or clone
+/// would fail late or leave the sandbox poisoned.
+fn refuse_smp_snapshot(vcpus: u32, operation: &str) -> Result<()> {
+    if vcpus > 1 {
+        return Err(vcpus_error(
+            vcpus,
+            format!("{operation}: SMP guests cannot be snapshotted or restored"),
+        ));
+    }
+    Ok(())
+}
+
+/// The two fixed windows Hyperlight's `build_kvm_smp_with_initrd` admits: up
+/// to the KVM identity page at 0xFEF00000, and above 32-bit MMIO at 4 GiB.
+const SMP_INITRD_LOW_BASE: u64 = 0xFEF0_0000;
+const SMP_INITRD_LOW_MAX: u64 = 0x10B_C000;
+const SMP_INITRD_HIGH_BASE: u64 = 0x1_0000_0000;
+/// The largest initrd an SMP guest takes (`256 MiB` high window).
+const SMP_INITRD_MAX: u64 = 0x1000_0000;
+
+/// The window an archive of `len` bytes goes in: the low one when it fits
+/// there, else the high one; none when it fits neither.  Never any other base.
+#[cfg_attr(
+    not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    )),
+    allow(dead_code)
+)]
+fn smp_initrd_base(len: u64) -> Option<u64> {
+    match len {
+        0 => None,
+        1..=SMP_INITRD_LOW_MAX => Some(SMP_INITRD_LOW_BASE),
+        _ if len <= SMP_INITRD_MAX => Some(SMP_INITRD_HIGH_BASE),
+        _ => None,
+    }
+}
+
+fn check_smp_initrd_bounds(len: u64, vcpus: u32, max: u64) -> Result<u64> {
+    if len == 0 || len > max {
+        return Err(vcpus_error(
+            vcpus,
+            format!(
+                "the initrd is {len} bytes; an SMP guest takes 1 to {max} bytes \
+                 (an archive is never truncated)"
+            ),
+        ));
+    }
+    Ok(len)
+}
+
+/// The length of an SMP guest's initrd, if it is a regular file of 1 to `max`
+/// bytes.
+fn smp_initrd_len(path: &Path, vcpus: u32, max: u64) -> Result<u64> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| vcpus_error(vcpus, format!("cannot read the initrd: {e}")))?;
+    if !meta.is_file() {
+        return Err(vcpus_error(vcpus, "the initrd is not a regular file"));
+    }
+    check_smp_initrd_bounds(meta.len(), vcpus, max)
+}
+
+fn validate_sealed_smp_initrd(
+    vcpus: u32,
+    restored: bool,
+    has_initrd_path: bool,
+    sealed_orig_len: Option<u64>,
+    max: u64,
+) -> Result<()> {
+    let Some(len) = sealed_orig_len else {
+        return Ok(());
+    };
+    if restored {
+        return Err(vcpus_error(
+            vcpus,
+            "a sealed SMP initrd cannot be used with a snapshot",
+        ));
+    }
+    if has_initrd_path {
+        return Err(vcpus_error(
+            vcpus,
+            "cannot combine initrd with sealed_smp_initrd",
+        ));
+    }
+    if vcpus < 2 {
+        return Err(vcpus_error(
+            vcpus,
+            "a sealed SMP initrd needs at least 2 vCPUs",
+        ));
+    }
+    check_smp_initrd_bounds(len, vcpus, max)?;
+    Ok(())
+}
+
+/// Stream-seal an SMP guest's initrd file into an immutable host backing
+/// (`2 MiB`-aligned read-only anonymous THP mapping with `PROT_NONE` guard
+/// pages, pre-faulted into Stage-2 EPT via `KVM_PRE_FAULT_MEMORY`, on Linux
+/// KVM; host-pinnable `ReadonlySharedMemory` mapped read-only/NX in Stage-2
+/// SLAT on Linux MSHV; read-only section on Windows WHP; anonymous `mmap` on
+/// macOS Apple Silicon HVF) without buffering the whole archive on the host
+/// heap: an archive that does not fit `1..=max` or is not a regular file is an
+/// error, never truncated, and one whose size changes before or during sealing
+/// is refused.
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+fn seal_smp_initrd_file(
+    path: &Path,
+    expected_len: Option<u64>,
+    vcpus: u32,
+    max: u64,
+) -> Result<SealedSmpInitrd> {
+    let len = smp_initrd_len(path, vcpus, max)?;
+    if expected_len.is_some_and(|exp| exp != len) {
+        return Err(vcpus_error(vcpus, "the initrd changed while it was read"));
+    }
+    let sealed = SealedSmpInitrd::from_file(path).map_err(|e| {
+        let msg = e.to_string();
+        if msg.contains("truncated during seal") || msg.contains("grew during seal") {
+            vcpus_error(vcpus, "the initrd changed while it was read")
+        } else {
+            vcpus_error(vcpus, format!("cannot read the initrd: {e}"))
+        }
+    })?;
+    let sealed_len = sealed.orig_len() as u64;
+    check_smp_initrd_bounds(sealed_len, vcpus, max)?;
+    if sealed_len != len {
+        return Err(vcpus_error(vcpus, "the initrd changed while it was read"));
+    }
+    Ok(sealed)
+}
+
+/// Check a vCPU count against what this build and the other settings can
+/// run.  One vCPU is always accepted; more never fall back to one.
+fn validate_vcpus(
+    vcpus: u32,
+    restored: bool,
+    guest_log_level: bool,
+    scratch_mb: Option<usize>,
+    cpl0_syscalls: Option<bool>,
+) -> Result<()> {
+    // `Some(external_kernel)` when the SMP ELF syscall boot was asked for.
+    if let Some(external_kernel) = cpl0_syscalls {
+        if vcpus < 2 {
+            return Err(vcpus_error(
+                vcpus,
+                "the SMP ELF syscall boot is an SMP boot and needs at least 2 vCPUs",
+            ));
+        }
+        if !cfg!(all(
+            feature = "smp",
+            any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
+        )) {
+            return Err(vcpus_error(
+                vcpus,
+                "this build cannot boot the SMP ELF syscall ABI (needs the `smp` feature on Linux x86-64, Windows x86-64, or macOS Apple Silicon)",
+            ));
+        }
+        if !external_kernel {
+            return Err(vcpus_error(
+                vcpus,
+                "the SMP ELF syscall boot needs an explicit SMP kernel, not the 1-vCPU embedded one",
+            ));
+        }
+    }
+    if vcpus == 0 || vcpus > MAX_VCPUS {
+        return Err(vcpus_error(
+            vcpus,
+            format!("the count must be 1 to {MAX_VCPUS}"),
+        ));
+    }
+    if vcpus == 1 {
+        return Ok(());
+    }
+    if vcpus > SMP_MAX_VCPUS {
+        return Err(vcpus_error(
+            vcpus,
+            format!("the SMP backend runs at most {SMP_MAX_VCPUS}"),
+        ));
+    }
+    if !cfg!(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    )) {
+        return Err(vcpus_error(
+            vcpus,
+            "multi-vCPU needs Linux x86-64 (KVM or MSHV), Windows x86-64 WHP, or macOS Apple Silicon HVF and a build with the `smp` feature",
+        ));
+    }
+    if restored {
+        return Err(vcpus_error(
+            vcpus,
+            "a snapshot restores one vCPU; SMP checkpoints need stopped-machine live move",
+        ));
+    }
+    if guest_log_level {
+        return Err(vcpus_error(
+            vcpus,
+            "the SMP backend does not support a guest log level override",
+        ));
+    }
+    // Every vCPU has its own G2H pool, which the scratch area holds.
+    let pools = vcpus as usize * G2H_POOL_PAGES * PAGE_SIZE;
+    if let Some(mb) = scratch_mb
+        && mb_to_bytes(mb) <= pools
+    {
+        return Err(vcpus_error(
+            vcpus,
+            format!(
+                "{mb} MiB of scratch cannot hold {vcpus} G2H pools of {} bytes",
+                pools / vcpus as usize
+            ),
+        ));
+    }
+    Ok(())
 }
 
 /// What a snapshot depends on, as a tag suffix `k<kernel>-c<contract>`:
@@ -948,19 +1419,19 @@ fn apply_guest_msrs(builder: VmBuilder) -> Result<VmBuilder> {
 /// Choose how many WHP *surrogate processes* Hyperlight may use.
 ///
 /// On Windows, Hyperlight maps each VM's memory through a helper
-/// process so that many VMs can share one host process, and by default
-/// pre-spawns 512 of them the first time a sandbox is created.  Pass
-/// `0` to disable them: memory is mapped directly, there is no start-up
-/// cost, and the process may hold **one live sandbox at a time**, which
-/// is right for anything that runs one guest per process (the `hluk`
-/// CLI does this).  Pass `max > 0` to allow that many concurrent
-/// sandboxes, with helpers spawned on demand instead of up front.
+/// process so that many VMs can share one host process, spawning
+/// helpers lazily on demand (`0` initial, up to `512` concurrent
+/// sandboxes on x86-64 by default).  Pass `0` to disable surrogates
+/// altogether: memory is mapped directly in this process with no helper
+/// process, and the process may hold **one live sandbox at a time**,
+/// which is right for anything that runs one guest per process (the
+/// `hluk` CLI does this).  Pass `max > 0` to cap concurrent sandboxes
+/// at `max`, with helpers spawned on demand.
 ///
 /// Hyperlight reads this only from the environment, once, before the
 /// first sandbox exists, so this sets `HYPERLIGHT_MAX_SURROGATES` and
 /// `HYPERLIGHT_INITIAL_SURROGATES` and must be called before any
-/// sandbox is created; later calls have no effect.  Left alone,
-/// Hyperlight's own default applies.
+/// sandbox is created; later calls have no effect.
 #[cfg(windows)]
 pub fn configure_surrogates(max: usize) {
     // SAFETY: on Windows `set_var` is backed by `SetEnvironmentVariableW`,
@@ -1113,7 +1584,7 @@ enum Event {
 }
 
 /// The host's standing picture of the guest, folded from its events.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Guest {
     /// Named calls are served.
     has_driver: bool,
@@ -1425,12 +1896,28 @@ fn read_fd(
 }
 
 #[cfg(not(unix))]
-fn read_stdin(_: &StdinCanceller) -> std::io::Result<Vec<u8>> {
+fn read_stdin(cancel: &StdinCanceller) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
+    if cancel.0.load(std::sync::atomic::Ordering::Acquire) & STDIN_CLOSED != 0 {
+        return Ok(Vec::new());
+    }
     let mut data = vec![0u8; 4096];
     let n = std::io::stdin().read(&mut data)?;
     data.truncate(n);
     Ok(data)
+}
+
+fn async_host_call_init(
+    inbox: &async_calls::InboxMutex,
+    version: u64,
+) -> hyperlight_host::Result<u64> {
+    if version != async_calls::VERSION {
+        return Err(HyperlightError::Error(
+            "incompatible async host-call ABI".into(),
+        ));
+    }
+    inbox.lock().unwrap().negotiated = true;
+    Ok(async_calls::VERSION)
 }
 
 /// Runtime parameters for the guest's host functions.
@@ -1460,10 +1947,11 @@ pub(crate) struct GuestConfig {
     /// The guest's `/etc/resolv.conf`, written by the kernel at boot and on
     /// every restore; empty leaves the rootfs's own file in place.
     resolv_conf: Arc<Mutex<String>>,
-    /// Host networking state (`None` = networking disabled).  Shared with
-    /// the `net_*` host functions; kept here for the inter-step wait of
-    /// the cooperative step model.
+    /// Host networking state (disabled when no policy or listen ports are
+    /// configured).  Shared across `net_*`, async batches, inter-step
+    /// readiness waits, and external-resource quiescence checks.
     net: Arc<hostnet::Net>,
+    /// Host filesystem state and open-handle / in-flight accounting.
     hostfs: Arc<hostfs::HostFs>,
     /// Events from the guest's last entry, in order; shared with the event
     /// host functions, which push, and drained by [`absorb`](Self::absorb).
@@ -1475,7 +1963,6 @@ pub(crate) struct GuestConfig {
     host_functions: HostFunctionTable,
     async_inbox: Arc<async_calls::InboxMutex>,
     async_calls: Arc<async_calls::PendingCalls>,
-    batch_filesystem: Mutex<Arc<hostfs::BatchFunctions>>,
     halt_failed: std::sync::atomic::AtomicBool,
     /// What those events add up to.
     guest: Mutex<Guest>,
@@ -1536,7 +2023,6 @@ impl GuestConfig {
             host_functions: HostFunctionTable::default(),
             async_inbox,
             async_calls,
-            batch_filesystem: Mutex::default(),
             halt_failed: std::sync::atomic::AtomicBool::new(false),
             guest: Mutex::new(Guest::default()),
             profile: profile::Profile::new(),
@@ -1946,13 +2432,7 @@ impl GuestConfig {
         target.register_host_function(
             "AsyncHostCallInit",
             move |version: u64| -> hyperlight_host::Result<u64> {
-                if version != async_calls::VERSION {
-                    return Err(HyperlightError::Error(
-                        "incompatible async host-call ABI".into(),
-                    ));
-                }
-                inbox.lock().unwrap().negotiated = true;
-                Ok(async_calls::VERSION)
+                async_host_call_init(&inbox, version)
             },
         )?;
         let filesystem = hostfs::register(
@@ -1962,7 +2442,6 @@ impl GuestConfig {
             &self.profile,
             &self.async_inbox,
         )?;
-        *self.batch_filesystem.lock().unwrap() = filesystem.clone();
         let table = self.host_functions.clone();
         let inbox = self.async_inbox.clone();
         let net = self.net.clone();
@@ -2057,21 +2536,63 @@ impl GuestConfig {
     where
         Args: hyperlight_host::func::ValueTuple,
     {
+        #[cfg(not(loom))]
+        {
+            self.enter_with_reactor(sandbox, None, name, args)
+        }
+        #[cfg(loom)]
+        {
+            self.enter_core(sandbox, name, args)
+        }
+    }
+
+    #[cfg(not(loom))]
+    fn enter_with_reactor<Args>(
+        &self,
+        sandbox: &mut Sandbox,
+        reactor: Option<&async_calls::SmpReactor>,
+        name: &str,
+        args: Args,
+    ) -> Result<Yield>
+    where
+        Args: hyperlight_host::func::ValueTuple,
+    {
         // An entry starts with an empty inbox: a previous one that failed
         // in the hypervisor may have left events behind.
         self.events.lock().unwrap().clear();
-        let report = match self
-            .profile
-            .entry(name, || sandbox.call::<Vec<u8>>(name, args))
-        {
-            Ok(report) => report,
+        self.net.ack_all_ring_irqs();
+        let report_res = {
+            let _reactor_guard = reactor.map(|r| r.arm_step(Arc::new(sandbox.smp_wake_handle())));
+            self.profile
+                .entry(name, || sandbox.call::<Vec<u8>>(name, args))
+        };
+        if report_res.is_ok() {
+            let _ = sandbox.pump_stopped_net_rings(&self.net, reactor.is_some());
+        }
+        let report = match report_res {
+            Ok(report) => {
+                if name == "step_async" {
+                    use crate::async_calls::SharedInboxExt;
+                    self.async_inbox.retire_in_flight_step();
+                }
+                report
+            }
             Err(e) => {
+                let reactor_err = if reactor.is_some() {
+                    self.async_calls.take_error()
+                } else {
+                    None
+                };
                 // A guest stopped short (an abort, a crash, a cancel) poisons
-                // the sandbox: its timeline ends here, and a character it left
-                // cut short with it.  A call refused before the guest ran (too
-                // large for H2G, say) leaves it going, and the character too.
-                if sandbox.status().is_poisoned() {
-                    self.console.finish();
+                // the sandbox: its timeline ends here, and any pending async
+                // calls or cut-short console character end with it.  A call
+                // refused before the guest ran (too large for H2G, say) leaves
+                // it going, and both intact.
+                self.finish_entry_error(
+                    sandbox.status().is_poisoned() || sandbox.status().is_unrecoverable(),
+                );
+                if let Some(err) = reactor_err {
+                    return Err(Error::Wait(err));
                 }
                 return Err(e.into());
             }
@@ -2081,13 +2602,59 @@ impl GuestConfig {
         {
             self.halt_failed
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            async_calls::SharedInboxExt::clear_inbox(&*self.async_inbox);
+            self.async_calls.clear();
             self.console.finish();
             return Err(Error::Wait(std::io::Error::other(error.to_string())));
         }
         let yielded = self.absorb()?;
         debug!(?yielded, name, "entry");
         Ok(yielded)
+    }
+
+    #[cfg(loom)]
+    fn enter_core<Args>(&self, sandbox: &mut Sandbox, name: &str, args: Args) -> Result<Yield>
+    where
+        Args: hyperlight_host::func::ValueTuple,
+    {
+        self.events.lock().unwrap().clear();
+        let report = match self
+            .profile
+            .entry(name, || sandbox.call::<Vec<u8>>(name, args))
+        {
+            Ok(report) => {
+                if name == "step_async" {
+                    use crate::async_calls::SharedInboxExt;
+                    self.async_inbox.retire_in_flight_step();
+                }
+                report
+            }
+            Err(e) => {
+                self.finish_entry_error(
+                    sandbox.status().is_poisoned() || sandbox.status().is_unrecoverable(),
+                );
+                return Err(e.into());
+            }
+        };
+        if !report.is_empty()
+            && let Err(error) = self.accept_halt_report(&report)
+        {
+            self.halt_failed
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.async_calls.clear();
+            self.console.finish();
+            return Err(Error::Wait(std::io::Error::other(error.to_string())));
+        }
+        let yielded = self.absorb()?;
+        debug!(?yielded, name, "entry");
+        Ok(yielded)
+    }
+
+    fn finish_entry_error(&self, terminal_timeline: bool) {
+        if terminal_timeline {
+            self.async_calls.clear();
+            self.net.detach_all_rings();
+            self.console.finish();
+        }
     }
 
     fn record_yield(
@@ -2142,7 +2709,7 @@ impl GuestConfig {
             report.result.to_vec(),
         )?;
         if !report.batch.is_empty() {
-            let filesystem = self.batch_filesystem.lock().unwrap().clone();
+            let filesystem = self.hostfs.batch_functions();
             let net = self.net.clone();
             let ids = self.profile.time("halt submissions", || {
                 async_batch::submit(
@@ -2247,7 +2814,7 @@ impl GuestConfig {
 /// Used internally by [`SandboxBuilder::boot`] to auto-detect the entry
 /// point so callers don't need to set one manually.
 fn find_cpio_entry(path: &Path) -> Option<String> {
-    scan_cpio(path).entry
+    scan_cpio_with(path, false).entry
 }
 
 /// The runtime driver a rootfs CPIO carries (`/usr/local/bin/hl_pydriver`,
@@ -2257,8 +2824,17 @@ pub fn driver_entry(initrd: &Path) -> Option<String> {
     find_cpio_entry(initrd)
 }
 
+/// Read-ahead buffer size for [`scan_cpio_reader`]: skips directory entries and
+/// small files in userspace via [`std::io::BufReader::seek_relative`] while
+/// jumping over multi-megabyte binaries with a single OS seek.
+const CPIO_SCAN_BUF_LEN: usize = 256 * 1024;
+#[cfg(not(loom))]
+const CPIO_CACHE_MIN_BYTES: u64 = 64 * 1024;
+#[cfg(not(loom))]
+const CPIO_CACHE_CAP: usize = 8;
+
 /// What a single pass over a CPIO archive found.
-#[derive(Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 struct CpioScan {
     /// The driver entry point (`/usr/local/bin/hl_pydriver`), if any.
     entry: Option<String>,
@@ -2271,20 +2847,120 @@ struct CpioScan {
     runtime: Option<String>,
 }
 
-/// Scan a CPIO archive in one pass for the driver entry point and an
-/// optional runtime marker file.
-fn scan_cpio(path: &Path) -> CpioScan {
-    scan_cpio_inner(path).unwrap_or_default()
+#[cfg(not(loom))]
+#[derive(Clone, PartialEq, Eq)]
+struct CpioCacheKey {
+    path: PathBuf,
+    len: u64,
+    modified: std::time::SystemTime,
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
 }
 
-fn scan_cpio_inner(path: &Path) -> Option<CpioScan> {
-    let mut file = File::open(path).ok()?;
+#[cfg(not(loom))]
+struct CachedCpioScan {
+    key: CpioCacheKey,
+    scan: CpioScan,
+    scanned_runtime: bool,
+}
+
+#[cfg(not(loom))]
+fn cpio_cache_key(path: &Path) -> Option<CpioCacheKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() < CPIO_CACHE_MIN_BYTES {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(unix)]
+    let dev_ino = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    Some(CpioCacheKey {
+        path,
+        len: meta.len(),
+        modified,
+        #[cfg(unix)]
+        dev_ino,
+    })
+}
+
+/// Scan a CPIO archive in one pass for the driver entry point and (when
+/// `need_runtime` is true) an optional `etc/hluk-runtime` marker file.
+#[cfg(all(test, not(any(loom, hluk_loom))))]
+fn scan_cpio(path: &Path) -> CpioScan {
+    scan_cpio_with(path, true)
+}
+
+fn scan_cpio_with(path: &Path, need_runtime: bool) -> CpioScan {
+    #[cfg(not(loom))]
+    let cache_key = cpio_cache_key(path);
+    #[cfg(not(loom))]
+    if let Some(ref key) = cache_key {
+        static CACHE: std::sync::OnceLock<Mutex<Vec<CachedCpioScan>>> = std::sync::OnceLock::new();
+        let cache = CACHE.get_or_init(|| Mutex::new(Vec::with_capacity(CPIO_CACHE_CAP)));
+        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = entries
+            .iter()
+            .position(|e| e.key == *key && (e.scanned_runtime || !need_runtime))
+        {
+            let hit = entries.remove(pos);
+            let out = hit.scan.clone();
+            entries.push(hit);
+            return out;
+        }
+        drop(entries);
+
+        let Some(file) = File::open(path).ok() else {
+            return CpioScan::default();
+        };
+        let mut reader = std::io::BufReader::with_capacity(CPIO_SCAN_BUF_LEN, file);
+        let Some(scan) = scan_cpio_reader(&mut reader, need_runtime) else {
+            return CpioScan::default();
+        };
+        let mut entries = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = entries.iter().position(|e| e.key == *key) {
+            let prev = entries.remove(pos);
+            entries.push(CachedCpioScan {
+                key: key.clone(),
+                scan: CpioScan {
+                    entry: scan.entry.clone().or(prev.scan.entry),
+                    runtime: scan.runtime.clone().or(prev.scan.runtime),
+                },
+                scanned_runtime: prev.scanned_runtime || need_runtime,
+            });
+        } else {
+            if entries.len() == CPIO_CACHE_CAP {
+                entries.remove(0);
+            }
+            entries.push(CachedCpioScan {
+                key: key.clone(),
+                scan: scan.clone(),
+                scanned_runtime: need_runtime,
+            });
+        }
+        return scan;
+    }
+
+    let Some(file) = File::open(path).ok() else {
+        return CpioScan::default();
+    };
+    let mut reader = std::io::BufReader::with_capacity(CPIO_SCAN_BUF_LEN, file);
+    scan_cpio_reader(&mut reader, need_runtime).unwrap_or_default()
+}
+
+fn scan_cpio_reader<R: std::io::Read + Seek>(
+    reader: &mut std::io::BufReader<R>,
+    need_runtime: bool,
+) -> Option<CpioScan> {
     let mut header = [0u8; 110];
+    let mut stack_buf = [0u8; 512];
     let mut entry = None;
     let mut runtime = None;
 
     loop {
-        if file.read_exact(&mut header).is_err() {
+        if reader.read_exact(&mut header).is_err() {
             break;
         }
 
@@ -2293,51 +2969,67 @@ fn scan_cpio_inner(path: &Path) -> Option<CpioScan> {
             break;
         }
 
-        let namesize = u32::from_str_radix(std::str::from_utf8(&header[94..102]).ok()?, 16).ok()?;
+        let namesize =
+            u32::from_str_radix(std::str::from_utf8(&header[94..102]).ok()?, 16).ok()? as usize;
+        if namesize == 0 || namesize > 4096 {
+            return None;
+        }
         let filesize = u64::from_str_radix(std::str::from_utf8(&header[54..62]).ok()?, 16).ok()?;
 
-        let mut name_buf = vec![0u8; namesize as usize];
-        file.read_exact(&mut name_buf).ok()?;
-        let name = std::str::from_utf8(&name_buf).ok()?.trim_end_matches('\0');
+        let name_padding = (4 - ((110 + namesize) % 4)) % 4;
+        let name_total = namesize.checked_add(name_padding)?;
+        let mut heap_name = Vec::new();
+        let name_slice: &mut [u8] = if name_total <= stack_buf.len() {
+            &mut stack_buf[..name_total]
+        } else {
+            heap_name.resize(name_total, 0);
+            &mut heap_name[..]
+        };
+        reader.read_exact(name_slice).ok()?;
+        let name = std::str::from_utf8(&name_slice[..namesize])
+            .ok()?
+            .trim_end_matches('\0');
 
         if name == "TRAILER!!!" {
             break;
         }
 
-        let name_padding = (4 - ((110 + namesize) % 4)) % 4;
-        file.seek(SeekFrom::Current(name_padding as i64)).ok()?;
-
         if entry.is_none()
             && (name.starts_with("usr/local/bin/hl_") || name.starts_with("usr/bin/hl_"))
         {
             entry = Some(format!("/{name}"));
+            if !need_runtime {
+                break;
+            }
         }
+
+        let data_padding = (4 - (filesize % 4)) % 4;
 
         // A rootfs may carry its runtime name so scratch memory can be
         // sized even when the driver binary is shared between images.
-        if runtime.is_none() && name == "etc/hluk-runtime" && filesize < 64 {
-            let mut buf = vec![0u8; filesize as usize];
-            if file.read_exact(&mut buf).is_ok() {
-                if let Ok(s) = std::str::from_utf8(&buf) {
+        if need_runtime && runtime.is_none() && name == "etc/hluk-runtime" && filesize < 64 {
+            let total = (filesize + data_padding) as usize;
+            if reader.read_exact(&mut stack_buf[..total]).is_ok() {
+                if let Ok(s) = std::str::from_utf8(&stack_buf[..filesize as usize]) {
                     let s = s.trim();
                     if !s.is_empty() {
                         runtime = Some(s.to_string());
                     }
                 }
-                let data_padding = (4 - (filesize % 4)) % 4;
-                file.seek(SeekFrom::Current(data_padding as i64)).ok()?;
                 if entry.is_some() {
                     break;
                 }
                 continue;
             }
+            break;
         }
 
-        let data_padding = (4 - (filesize % 4)) % 4;
-        file.seek(SeekFrom::Current((filesize + data_padding) as i64))
-            .ok()?;
+        let skip = filesize.checked_add(data_padding)?;
+        if skip > 0 {
+            reader.seek_relative(i64::try_from(skip).ok()?).ok()?;
+        }
 
-        if entry.is_some() && runtime.is_some() {
+        if entry.is_some() && (!need_runtime || runtime.is_some()) {
             break;
         }
     }
@@ -2346,6 +3038,7 @@ fn scan_cpio_inner(path: &Path) -> Option<CpioScan> {
 }
 
 /// Resolve the entry point: explicit value → auto-detected from initrd → None.
+#[cfg(all(test, not(any(loom, hluk_loom))))]
 fn resolve_entry(entry: &Option<String>, initrd: &Option<PathBuf>) -> Option<String> {
     if let Some(e) = entry {
         return Some(e.clone());
@@ -2434,6 +3127,281 @@ fn mb_to_bytes(mb: usize) -> usize {
     mb.saturating_mul(MIB)
 }
 
+/// The guest's command line and the state its host functions share.
+#[allow(clippy::too_many_arguments)]
+fn make_guest_config(
+    entry: Option<&str>,
+    scratch_size: usize,
+    initrd_base: u64,
+    initrd_size: u64,
+    mounts: Vec<Mount>,
+    network: Option<NetworkPolicy>,
+    listen_ports: Option<ListenPorts>,
+    listen_redirect: Option<IpAddr>,
+    host_functions: HostFunctionTable,
+    console: Console,
+) -> Result<GuestConfig> {
+    // Build the kernel command line.
+    //
+    // Unikraft's uklibparam parser requires a `--` separator between
+    // kernel parameters (like vfs.fstab) and application arguments
+    // (like the entry point path).  Without `--`, uklibparam skips
+    // parsing entirely and cmdline parameters are silently ignored.
+    //
+    // Layout: <progname> [kernel params...] -- [entry point]
+    let mut cmdline = "unikraft-hyperlight".to_string();
+
+    cmdline.push_str(&fstab_arg(&mounts)?);
+
+    // The `--` separator is needed whenever there are kernel params (like
+    // vfs.fstab) before it, with or without an entry point: uklibparam
+    // strips everything up to `--` and adjusts argv so the elfloader sees
+    // the driver path at argv[1].  Without kernel params, skip `--` so
+    // argv[1] is the path directly (uklibparam's scan returns 0 for a
+    // leading `--` and skips adjustment).
+    if !mounts.is_empty() {
+        cmdline.push_str(" --");
+    }
+    if let Some(e) = entry {
+        write!(cmdline, " {e}").unwrap();
+    }
+
+    Ok(GuestConfig::new(
+        cmdline,
+        Some(scratch_size),
+        initrd_base,
+        initrd_size,
+        mounts,
+        network,
+        listen_ports,
+        listen_redirect,
+    )
+    .with_host_functions(host_functions)
+    .with_console(console))
+}
+
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+type SealedInitrdSlot = Option<SealedSmpInitrd>;
+#[cfg(not(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+)))]
+type SealedInitrdSlot = Option<std::convert::Infallible>;
+
+fn sealed_initrd_orig_len(slot: &SealedInitrdSlot) -> Option<u64> {
+    #[cfg(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    {
+        slot.as_ref().map(|s| s.orig_len() as u64)
+    }
+    #[cfg(not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    )))]
+    {
+        match *slot {
+            Some(never) => match never {},
+            None => None,
+        }
+    }
+}
+
+#[cfg_attr(
+    not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    )),
+    allow(dead_code)
+)]
+struct SmpBuildSpec<'a> {
+    kernel: &'a Option<PathBuf>,
+    embedded_cpl0: bool,
+    initrd: &'a Option<PathBuf>,
+    expected_initrd_len: Option<u64>,
+    sealed_initrd: SealedInitrdSlot,
+    entry: &'a Option<String>,
+    scratch_mb: usize,
+    vcpus: u32,
+    timeout: Duration,
+    #[allow(dead_code)]
+    cpl0_syscalls: bool,
+    mounts: Vec<Mount>,
+    network: Option<NetworkPolicy>,
+    listen_ports: Option<ListenPorts>,
+    listen_redirect: Option<IpAddr>,
+    host_functions: HostFunctionTable,
+    guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    console: Console,
+}
+
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+fn build_kvm_smp(
+    spec: SmpBuildSpec<'_>,
+    prepare: impl FnOnce(&GuestConfig),
+) -> Result<(Sandbox, GuestConfig)> {
+    let scratch_size = mb_to_bytes(spec.scratch_mb);
+    info!(
+        scratch_mb = spec.scratch_mb,
+        vcpus = spec.vcpus,
+        "guest memory"
+    );
+    let sealed = match (spec.sealed_initrd, spec.initrd.as_deref()) {
+        (Some(_), Some(_)) => {
+            return Err(vcpus_error(
+                spec.vcpus,
+                "cannot combine initrd with sealed_smp_initrd",
+            ));
+        }
+        (Some(sealed), None) => {
+            check_smp_initrd_bounds(sealed.orig_len() as u64, spec.vcpus, SMP_INITRD_MAX)?;
+            Some(sealed)
+        }
+        (None, Some(path)) => Some(seal_smp_initrd_file(
+            path,
+            spec.expected_initrd_len,
+            spec.vcpus,
+            SMP_INITRD_MAX,
+        )?),
+        (None, None) => None,
+    };
+    let (initrd_base, initrd_size) = match &sealed {
+        Some(s) => {
+            let len = s.orig_len() as u64;
+            let base = smp_initrd_base(len)
+                .ok_or_else(|| vcpus_error(spec.vcpus, "the initrd fits no SMP window"))?;
+            (base, len)
+        }
+        None => (0, 0),
+    };
+    let config = make_guest_config(
+        spec.entry.as_deref(),
+        scratch_size,
+        initrd_base,
+        initrd_size,
+        spec.mounts,
+        spec.network,
+        spec.listen_ports,
+        spec.listen_redirect,
+        spec.host_functions,
+        spec.console,
+    )?;
+    prepare(&config);
+    let mut functions = hyperlight_host::HostFunctions::default();
+    config.register(&mut functions)?;
+    let mut builder = match spec.kernel {
+        Some(path) => VmBuilder::from_file(path),
+        #[cfg(feature = "smp-embedded-guest")]
+        None if spec.embedded_cpl0 => VmBuilder::from_bytes(SMP_CPL0_ELF),
+        None => VmBuilder::from_bytes(KERNEL),
+    };
+    #[cfg(not(feature = "smp-embedded-guest"))]
+    let _ = spec.embedded_cpl0;
+    builder = apply_transport(builder.scratch_size(scratch_size));
+    if let Some(level) = spec.guest_log_level {
+        builder = builder.guest_log_level(level);
+    }
+    let builder = builder.host_functions(functions).num_vcpus(spec.vcpus)?;
+    let initrd_arg = sealed.map(|s| (initrd_base, s));
+    let sandbox = {
+        #[cfg(all(not(feature = "mshv"), target_os = "linux", target_arch = "x86_64"))]
+        let built =
+            builder.build_kvm_smp_with_sealed_initrd(spec.timeout, initrd_arg, spec.cpl0_syscalls);
+        #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
+        let built = match initrd_arg {
+            Some((base, SealedSmpInitrd::Mshv(s))) => builder.build_mshv_smp_with_sealed_initrd(
+                spec.timeout,
+                Some((base, s)),
+                spec.cpl0_syscalls,
+            ),
+            Some((base, SealedSmpInitrd::Kvm(s))) => builder.build_kvm_smp_with_sealed_initrd(
+                spec.timeout,
+                Some((base, s)),
+                spec.cpl0_syscalls,
+            ),
+            None if linux_mshv_active() => {
+                builder.build_mshv_smp_with_sealed_initrd(spec.timeout, None, spec.cpl0_syscalls)
+            }
+            None => {
+                builder.build_kvm_smp_with_sealed_initrd(spec.timeout, None, spec.cpl0_syscalls)
+            }
+        };
+        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+        let built =
+            builder.build_whp_smp_with_sealed_initrd(spec.timeout, initrd_arg, spec.cpl0_syscalls);
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        let built = {
+            let _ = spec.cpl0_syscalls;
+            builder.build_hvf_smp_with_sealed_initrd(spec.timeout, initrd_arg)
+        };
+        match built {
+            Ok(sandbox) => {
+                debug!(cmdline = %config.cmdline, "SMP sandbox created");
+                sandbox
+            }
+            Err(e) => {
+                config.console.finish();
+                let output = config.take_output();
+                if !output.text.is_empty() || output.truncated() {
+                    tracing::error!(
+                        output = %output.text,
+                        omitted = output.omitted,
+                        "guest console output before the boot failure"
+                    );
+                }
+                return Err(e.into());
+            }
+        }
+    };
+    Ok((sandbox, config))
+}
+
+#[cfg(not(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+)))]
+fn build_kvm_smp(
+    spec: SmpBuildSpec<'_>,
+    _prepare: impl FnOnce(&GuestConfig),
+) -> Result<(Sandbox, GuestConfig)> {
+    Err(vcpus_error(spec.vcpus, "this build has no SMP backend"))
+}
+
 /// Assemble the uninitialized sandbox and its [`GuestConfig`] from the
 /// pieces a [`SandboxBuilder`] gathered.  `kernel` is `None` for the
 /// embedded [`KERNEL`], `Some` for an external one; `initrd` is `None`
@@ -2488,46 +3456,18 @@ fn assemble_sandbox(
         (0, 0)
     };
 
-    let entry = resolve_entry(entry, initrd);
-
-    // Build the kernel command line.
-    //
-    // Unikraft's uklibparam parser requires a `--` separator between
-    // kernel parameters (like vfs.fstab) and application arguments
-    // (like the entry point path).  Without `--`, uklibparam skips
-    // parsing entirely and cmdline parameters are silently ignored.
-    //
-    // Layout: <progname> [kernel params...] -- [entry point]
-    let mut cmdline = "unikraft-hyperlight".to_string();
-
-    cmdline.push_str(&fstab_arg(&mounts)?);
-
-    // Entry point path.  The `--` separator is needed only when there
-    // are kernel params (like vfs.fstab) before it — uklibparam strips
-    // everything up to `--` and adjusts argv so the elfloader sees the
-    // driver path at argv[1].  Without kernel params, skip `--` so
-    // argv[1] is the path directly (uklibparam's scan returns 0 for a
-    // leading `--` and skips adjustment).
-    if let Some(e) = &entry {
-        if !mounts.is_empty() {
-            write!(cmdline, " -- {e}").unwrap();
-        } else {
-            write!(cmdline, " {e}").unwrap();
-        }
-    }
-
-    let config = GuestConfig::new(
-        cmdline,
-        Some(scratch_size),
+    let config = make_guest_config(
+        entry.as_deref(),
+        scratch_size,
         initrd_base,
         initrd_size,
         mounts,
         network,
         listen_ports,
         listen_redirect,
-    )
-    .with_host_functions(host_functions)
-    .with_console(console);
+        host_functions,
+        console,
+    )?;
 
     let mut host_funcs = HostFunctions::default();
     config.register(&mut host_funcs)?;
@@ -2568,6 +3508,7 @@ fn assemble_sandbox(
 pub struct SandboxBuilder {
     kernel: Option<PathBuf>,
     initrd: Option<PathBuf>,
+    sealed_initrd: SealedInitrdSlot,
     entry: Option<String>,
     scratch_mb: Option<usize>,
     /// When set, [`boot`](Self::boot) restores this snapshot instead of
@@ -2587,6 +3528,10 @@ pub struct SandboxBuilder {
     console_terminal: bool,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     on_interrupt_handle: Option<InterruptHandleHook>,
+    vcpus: u32,
+    smp_timeout: Duration,
+    cpl0_syscalls: bool,
+    embedded_cpl0: bool,
 }
 
 // A builder is made on one thread and booted on another, or shared before
@@ -2602,6 +3547,7 @@ impl SandboxBuilder {
         Self {
             kernel: None,
             initrd: None,
+            sealed_initrd: None,
             entry: None,
             scratch_mb: None,
             snapshot: None,
@@ -2618,6 +3564,10 @@ impl SandboxBuilder {
             console_terminal: false,
             guest_log_level: None,
             on_interrupt_handle: None,
+            vcpus: 1,
+            smp_timeout: DEFAULT_SMP_TIMEOUT,
+            cpl0_syscalls: false,
+            embedded_cpl0: false,
         }
     }
 
@@ -2683,10 +3633,94 @@ impl SandboxBuilder {
         self
     }
 
+    /// Attach a pre-sealed [`SealedSmpInitrd`] (`1..=268,435,456` bytes) for
+    /// zero-copy reuse across Linux x86-64 (KVM and MSHV), Windows x86-64 WHP,
+    /// and macOS Apple Silicon HVF SMP boots (and Linux x86-64 KVM
+    /// [`restore_paused_kvm_smp`](Self::restore_paused_kvm_smp)).
+    /// Mutually exclusive with [`initrd`](Self::initrd) and snapshots, and
+    /// requires at least 2 [`vcpus`](Self::vcpus); invalid combinations fail
+    /// with [`Error::Vcpus`].  When booting a runtime rootfs without an `initrd`
+    /// path, pass [`entry`](Self::entry) (for example via [`driver_entry`]) and
+    /// [`scratch_mb`](Self::scratch_mb) (via [`default_scratch_mb`]).
+    #[cfg(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub fn sealed_smp_initrd(mut self, initrd: SealedSmpInitrd) -> Self {
+        self.sealed_initrd = Some(initrd);
+        self
+    }
+
     /// Swap in an external kernel (see [`from_kernel`](Self::from_kernel) for
     /// the ABI caveats).
     pub fn kernel(mut self, path: impl Into<PathBuf>) -> Self {
         self.kernel = Some(path.into());
+        self
+    }
+
+    /// The number of vCPUs, 1 by default.  More than one needs the `smp`
+    /// feature on Linux x86-64 (KVM or MSHV), Windows x86-64 WHP, or macOS
+    /// Apple Silicon HVF (at most [`SMP_MAX_VCPUS`]) and a self-contained or
+    /// embedded SMP kernel; [`boot`](Self::boot) fails with [`Error::Vcpus`]
+    /// otherwise, never running on one vCPU.
+    pub fn vcpus(mut self, count: u32) -> Self {
+        self.vcpus = count;
+        self
+    }
+
+    /// Boot the SMP kernel in Linux ELF syscall mode (same-privilege CPL0
+    /// `syscall` on x86-64; native `svc #0` via `VBAR_EL1` on arm64).
+    /// Explicit opt-in: it needs the `smp` feature on Linux x86-64, Windows
+    /// x86-64, or macOS Apple Silicon, at least 2 vCPUs, and an explicit or
+    /// embedded SMP kernel; [`boot`](Self::boot) fails with [`Error::Vcpus`]
+    /// otherwise.  Fresh boot only (no snapshot, restore or warm start).
+    pub fn smp_cpl0_syscalls(mut self, on: bool) -> Self {
+        self.cpl0_syscalls = on;
+        self
+    }
+
+    /// Boot the SMP guest this build embeds (`elfloader` verified at build time
+    /// against [`SMP_CPL0_ELF_SHA256`] on Linux/Windows x86-64 or
+    /// [`SMP_ARM64_ELF_SHA256`] on macOS Apple Silicon), so no kernel path is
+    /// taken.  Requires at least 2 [`vcpus`](Self::vcpus), fresh boot, and no
+    /// [`kernel`](Self::kernel).
+    #[cfg(all(
+        feature = "smp-embedded-guest",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub fn from_embedded_smp_cpl0() -> Self {
+        Self {
+            cpl0_syscalls: true,
+            embedded_cpl0: true,
+            ..Self::empty()
+        }
+    }
+
+    /// Architecture-neutral alias for [`from_embedded_smp_cpl0`](Self::from_embedded_smp_cpl0).
+    #[cfg(all(
+        feature = "smp-embedded-guest",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub fn from_embedded_smp_elf() -> Self {
+        Self::from_embedded_smp_cpl0()
+    }
+
+    /// How long one guest entry may run on the SMP backend (default
+    /// [`DEFAULT_SMP_TIMEOUT`]).  One vCPU ignores it.
+    pub fn smp_timeout(mut self, timeout: Duration) -> Self {
+        self.smp_timeout = timeout;
         self
     }
 
@@ -2988,6 +4022,7 @@ impl SandboxBuilder {
         let Self {
             kernel,
             initrd,
+            sealed_initrd,
             entry,
             scratch_mb,
             snapshot,
@@ -3004,16 +4039,33 @@ impl SandboxBuilder {
             console_terminal,
             guest_log_level,
             on_interrupt_handle,
+            vcpus,
+            smp_timeout,
+            cpl0_syscalls,
+            embedded_cpl0,
         } = self;
-        // The empty name asks for the list of functions, one per line, so
-        // neither it nor a line break can be in a function's name.
-        if let Some(name) = host_functions
-            .keys()
-            .find(|n| n.is_empty() || n.contains(['\n', '\r']))
-        {
-            return Err(Error::HostFunctionName { name: name.clone() });
+        validate_sealed_smp_initrd(
+            vcpus,
+            snapshot.is_some(),
+            initrd.is_some(),
+            sealed_initrd_orig_len(&sealed_initrd),
+            SMP_INITRD_MAX,
+        )?;
+        // The embedded guest runs only under the CPL0 ABI, on its own bytes.
+        if embedded_cpl0 && (kernel.is_some() || !cpl0_syscalls) {
+            return Err(vcpus_error(
+                vcpus,
+                "the embedded SMP guest takes no other kernel and needs the CPL0 syscall ABI",
+            ));
         }
-        let host_functions: HostFunctionTable = Arc::new(host_functions);
+        validate_vcpus(
+            vcpus,
+            snapshot.is_some(),
+            guest_log_level.is_some(),
+            scratch_mb,
+            cpl0_syscalls.then(|| kernel.is_some() || embedded_cpl0),
+        )?;
+        let host_functions = validate_host_functions(host_functions)?;
 
         let restored = snapshot.is_some();
         if restored
@@ -3056,80 +4108,93 @@ impl SandboxBuilder {
                 (sandbox, cfg)
             }
             None => {
-                // Scan the initrd once for the driver entry point and
-                // the optional runtime marker; the result sizes the
-                // scratch memory and resolves the entry so
-                // `assemble_sandbox` does not scan a second time.
-                let scan = if scratch_mb.is_none() || entry.is_none() {
-                    initrd.as_deref().map(scan_cpio).unwrap_or_default()
+                // An SMP initrd must fit before the CPIO scan reads any of it.
+                let expected_initrd_len = match (vcpus > 1, initrd.as_deref()) {
+                    (true, Some(path)) => Some(smp_initrd_len(path, vcpus, SMP_INITRD_MAX)?),
+                    _ => None,
+                };
+                let (scratch, entry) =
+                    resolve_scratch_and_entry(initrd.as_deref(), scratch_mb, entry, true);
+                if vcpus > 1 {
+                    build_kvm_smp(
+                        SmpBuildSpec {
+                            kernel: &kernel,
+                            embedded_cpl0,
+                            initrd: &initrd,
+                            expected_initrd_len,
+                            sealed_initrd,
+                            entry: &entry,
+                            scratch_mb: scratch,
+                            vcpus,
+                            timeout: smp_timeout,
+                            cpl0_syscalls,
+                            mounts,
+                            network,
+                            listen_ports,
+                            listen_redirect,
+                            host_functions,
+                            guest_log_level,
+                            console: Console::new(output_limit, echo_output, console_terminal),
+                        },
+                        |cfg| {
+                            cfg.set_env_vars(&env_refs);
+                            if let Some(rc) = &resolv_conf {
+                                cfg.set_resolv_conf(rc);
+                            }
+                            if let Some(on) = profile {
+                                cfg.profile.set_enabled(on);
+                            }
+                        },
+                    )?
                 } else {
-                    CpioScan::default()
-                };
-                let scratch = scratch_mb.unwrap_or_else(|| {
-                    scan.runtime
-                        .as_deref()
-                        .and_then(runtime_scratch_mb)
-                        .or_else(|| {
-                            scan.entry
-                                .as_deref()
-                                .and_then(|p| p.rsplit('/').next())
-                                .and_then(driver_scratch_mb)
-                        })
-                        .unwrap_or(DEFAULT_SCRATCH_MB)
-                });
-                let entry = entry.or_else(|| {
-                    if let Some(ref d) = scan.entry {
-                        info!(entry = %d, "auto-detected driver entry point");
+                    let (builder, cfg) = assemble_sandbox(
+                        &kernel,
+                        &initrd,
+                        &entry,
+                        scratch,
+                        mounts,
+                        network,
+                        listen_ports,
+                        listen_redirect,
+                        host_functions,
+                        guest_log_level,
+                        Console::new(output_limit, echo_output, console_terminal),
+                    )?;
+                    // Before the boot: the kernel fetches the environment once
+                    // on its way to main(), so an entry-point program starts
+                    // with these; a driver refreshes them on every call anyway.
+                    cfg.set_env_vars(&env_refs);
+                    // Likewise fetched once the rootfs is mounted, before main().
+                    if let Some(rc) = &resolv_conf {
+                        cfg.set_resolv_conf(rc);
                     }
-                    scan.entry
-                });
-                let (builder, cfg) = assemble_sandbox(
-                    &kernel,
-                    &initrd,
-                    &entry,
-                    scratch,
-                    mounts,
-                    network,
-                    listen_ports,
-                    listen_redirect,
-                    host_functions,
-                    guest_log_level,
-                    Console::new(output_limit, echo_output, console_terminal),
-                )?;
-                // Before the boot: the kernel fetches the environment once
-                // on its way to main(), so an entry-point program starts
-                // with these; a driver refreshes them on every call anyway.
-                cfg.set_env_vars(&env_refs);
-                // Likewise fetched once the rootfs is mounted, before main().
-                if let Some(rc) = &resolv_conf {
-                    cfg.set_resolv_conf(rc);
-                }
-                if let Some(on) = profile {
-                    cfg.profile.set_enabled(on);
-                }
-                let sandbox = match cfg
-                    .profile
-                    .time("boot: evolve (cold boot)", || builder.build())
-                {
-                    Ok(sandbox) => sandbox,
-                    Err(e) => {
-                        // The guest's output is the diagnosis: all of it, a
-                        // character cut short included, or under a limit its
-                        // beginning and how much is missing.  The kernel's
-                        // own messages were logged as they came.
-                        cfg.console.finish();
-                        let output = cfg.take_output();
-                        if !output.text.is_empty() || output.truncated() {
-                            tracing::error!(
-                                output = %output.text,
-                                omitted = output.omitted,
-                                "guest console output before the boot failure"
-                            );
+                    if let Some(on) = profile {
+                        cfg.profile.set_enabled(on);
+                    }
+                    let sandbox = match cfg
+                        .profile
+                        .time("boot: evolve (cold boot)", || builder.build())
+                    {
+                        Ok(sandbox) => sandbox,
+                        Err(e) => {
+                            // The guest's output is the diagnosis: all of it, a
+                            // character cut short included, or under a limit its
+                            // beginning and how much is missing.  The kernel's
+                            // own messages were logged as they came.
+                            cfg.console.finish();
+                            let output = cfg.take_output();
+                            if !output.text.is_empty() || output.truncated() {
+                                tracing::error!(
+                                    output = %output.text,
+                                    omitted = output.omitted,
+                                    "guest console output before the boot failure"
+                                );
+                            }
+                            return Err(e.into());
                         }
-                        return Err(e.into());
-                    }
-                };
-                (sandbox, cfg)
+                    };
+                    (sandbox, cfg)
+                }
             }
         };
         // The earliest the handle exists.  No guest code has run in a
@@ -3155,8 +4220,12 @@ impl SandboxBuilder {
             }
         };
         sandbox.bind_net_user_scratch(&cfg.net);
+        #[cfg(not(loom))]
+        let smp_reactor = build_smp_reactor(vcpus, &cfg)?;
         let async_calls = cfg.async_calls.clone();
         let mut app = AppSandbox {
+            #[cfg(not(loom))]
+            smp_reactor,
             sandbox,
             async_calls,
             config: cfg,
@@ -3164,6 +4233,8 @@ impl SandboxBuilder {
             pending: None,
             clean_scratch_bytes: 0,
             async_poisoned: false,
+            vcpus,
+            cpl0_syscalls,
         };
         if restored {
             // Put the image right for this host before anyone can observe
@@ -3176,6 +4247,52 @@ impl SandboxBuilder {
         app.check_async_support()?;
         Ok(app)
     }
+}
+
+fn validate_host_functions(
+    host_functions: std::collections::BTreeMap<String, RegisteredHostFunction>,
+) -> Result<HostFunctionTable> {
+    if let Some(name) = host_functions
+        .keys()
+        .find(|n| n.is_empty() || n.contains(['\n', '\r']))
+    {
+        return Err(Error::HostFunctionName { name: name.clone() });
+    }
+    Ok(Arc::new(host_functions))
+}
+
+fn resolve_scratch_and_entry(
+    initrd: Option<&Path>,
+    scratch_mb: Option<usize>,
+    entry: Option<String>,
+    log_auto: bool,
+) -> (usize, Option<String>) {
+    let scan = if scratch_mb.is_none() || entry.is_none() {
+        initrd
+            .map(|path| scan_cpio_with(path, scratch_mb.is_none()))
+            .unwrap_or_default()
+    } else {
+        CpioScan::default()
+    };
+    let scratch = scratch_mb.unwrap_or_else(|| {
+        scan.runtime
+            .as_deref()
+            .and_then(runtime_scratch_mb)
+            .or_else(|| {
+                scan.entry
+                    .as_deref()
+                    .and_then(|p| p.rsplit('/').next())
+                    .and_then(driver_scratch_mb)
+            })
+            .unwrap_or(DEFAULT_SCRATCH_MB)
+    });
+    let entry = entry.or_else(|| {
+        if log_auto && let Some(ref d) = scan.entry {
+            info!(entry = %d, "auto-detected driver entry point");
+        }
+        scan.entry
+    });
+    (scratch, entry)
 }
 
 /// Whether a `resolv.conf` line is an `options` line carrying the
@@ -3257,7 +4374,107 @@ impl From<String> for Exec {
     }
 }
 
-// ── AppSandbox ──────────────────────────────────────────────────────────
+#[cfg(not(loom))]
+struct HyperlightUserScratch(hyperlight_host::UserScratchHandle);
+
+#[cfg(not(loom))]
+impl hostnet::UserScratchAccess for HyperlightUserScratch {
+    fn user_scratch_gpa_bounds(&self) -> Option<(u64, usize)> {
+        self.0.gpa_bounds()
+    }
+
+    fn with_user_scratch(
+        &self,
+        offset: usize,
+        len: usize,
+        f: &mut hostnet::RingScratchCallback<'_>,
+    ) -> std::result::Result<bool, i32> {
+        let mut inner_res = Ok(());
+        match self.0.with_user_scratch(offset, len, |mem, base| {
+            let view = hostnet::HostSharedMemoryView::new(mem, base, len);
+            inner_res = f(&view);
+            Ok(())
+        }) {
+            Ok(Some(())) => inner_res.map(|()| true),
+            Ok(None) => Ok(false),
+            Err(_) => Err(errno::EFAULT),
+        }
+    }
+}
+
+trait SandboxUserScratchExt {
+    #[cfg(not(loom))]
+    fn bind_net_user_scratch(&self, net: &hostnet::Net);
+
+    #[cfg(loom)]
+    fn bind_net_user_scratch(&self, net: &hostnet::Net) {
+        let _ = net;
+    }
+
+    fn pump_stopped_net_rings(
+        &mut self,
+        net: &hostnet::Net,
+        post_step_recheck: bool,
+    ) -> Result<bool>;
+}
+
+impl SandboxUserScratchExt for Sandbox {
+    #[cfg(not(loom))]
+    fn bind_net_user_scratch(&self, net: &hostnet::Net) {
+        net.set_user_scratch(Some(Arc::new(HyperlightUserScratch(
+            self.user_scratch_handle(),
+        ))));
+    }
+
+    fn pump_stopped_net_rings(
+        &mut self,
+        net: &hostnet::Net,
+        post_step_recheck: bool,
+    ) -> Result<bool> {
+        if !net.has_bound_rings() {
+            return Ok(false);
+        }
+        #[cfg(not(loom))]
+        {
+            let sandbox = &mut *self;
+            net.pump_stopped_rings_with(post_step_recheck, &mut |offset, len, f| {
+                let mut inner_res = Ok(());
+                sandbox
+                    .with_stopped_user_scratch(offset, len, |mem, base| {
+                        let view = hostnet::HostSharedMemoryView::new(mem, base, len);
+                        inner_res = f(&view);
+                        Ok(())
+                    })
+                    .map_err(|_| errno::EFAULT)?;
+                inner_res
+            })
+            .map_err(|e| Error::Wait(std::io::Error::from_raw_os_error(e)))
+        }
+        #[cfg(loom)]
+        {
+            let _ = post_step_recheck;
+            net.pump_rings_once()
+                .map_err(|e| Error::Wait(std::io::Error::from_raw_os_error(e)))
+        }
+    }
+}
+
+#[cfg(not(loom))]
+fn build_smp_reactor(vcpus: u32, cfg: &GuestConfig) -> Result<Option<async_calls::SmpReactor>> {
+    if vcpus <= 1 {
+        return Ok(None);
+    }
+    let reactor = async_calls::SmpReactor::with_net(cfg.async_calls.clone(), cfg.net.clone())
+        .map_err(Error::Wait)?;
+    Ok(Some(reactor))
+}
+
+#[cfg(not(loom))]
+impl async_calls::PvIrqWaker for hyperlight_host::SmpWakeHandle {
+    fn signal_pv_irq(&self, vcpu_id: usize, vector: u8) -> bool {
+        Self::signal_pv_irq(self, vcpu_id, vector).unwrap_or(false)
+    }
+}
 
 /// A booted guest: the Hyperlight sandbox and the host-side state its host
 /// functions share, as one handle.  Returned by [`SandboxBuilder::boot`].
@@ -3291,73 +4508,11 @@ impl From<String> for Exec {
 /// and [`restore`](Self::restore) / [`restore_from`](Self::restore_from)
 /// bring it back.  Dropping the sandbox tears
 /// the VM down and releases every host socket it held.
-struct HyperlightUserScratch(hyperlight_host::UserScratchHandle);
-
-impl hostnet::UserScratchAccess for HyperlightUserScratch {
-    fn user_scratch_gpa_bounds(&self) -> Option<(u64, usize)> {
-        self.0.gpa_bounds()
-    }
-
-    fn with_user_scratch(
-        &self,
-        offset: usize,
-        len: usize,
-        f: &mut hostnet::RingScratchCallback<'_>,
-    ) -> std::result::Result<bool, i32> {
-        let mut inner_res = Ok(());
-        match self.0.with_user_scratch(offset, len, |mem, base| {
-            let view = hostnet::HostSharedMemoryView::new(mem, base, len);
-            inner_res = f(&view);
-            Ok(())
-        }) {
-            Ok(Some(())) => inner_res.map(|()| true),
-            Ok(None) => Ok(false),
-            Err(_) => Err(errno::EFAULT),
-        }
-    }
-}
-
-trait SandboxUserScratchExt {
-    fn bind_net_user_scratch(&self, net: &hostnet::Net);
-    fn pump_stopped_net_rings(
-        &mut self,
-        net: &hostnet::Net,
-        post_step_recheck: bool,
-    ) -> Result<bool>;
-}
-
-impl SandboxUserScratchExt for Sandbox {
-    fn bind_net_user_scratch(&self, net: &hostnet::Net) {
-        net.set_user_scratch(Some(Arc::new(HyperlightUserScratch(
-            self.user_scratch_handle(),
-        ))));
-    }
-
-    fn pump_stopped_net_rings(
-        &mut self,
-        net: &hostnet::Net,
-        post_step_recheck: bool,
-    ) -> Result<bool> {
-        if !net.has_bound_rings() {
-            return Ok(false);
-        }
-        let sandbox = &mut *self;
-        net.pump_stopped_rings_with(post_step_recheck, &mut |offset, len, f| {
-            let mut inner_res = Ok(());
-            sandbox
-                .with_stopped_user_scratch(offset, len, |mem, base| {
-                    let view = hostnet::HostSharedMemoryView::new(mem, base, len);
-                    inner_res = f(&view);
-                    Ok(())
-                })
-                .map_err(|_| errno::EFAULT)?;
-            inner_res
-        })
-        .map_err(|e| Error::Wait(std::io::Error::from_raw_os_error(e)))
-    }
-}
-
 pub struct AppSandbox {
+    /// Joined first on drop so background polling stops before the VM or
+    /// host tables tear down.
+    #[cfg(not(loom))]
+    smp_reactor: Option<async_calls::SmpReactor>,
     sandbox: Sandbox,
     config: GuestConfig,
     /// The [`Yield::Exited`] the guest process ended with, once it has;
@@ -3372,6 +4527,9 @@ pub struct AppSandbox {
     clean_scratch_bytes: u64,
     async_calls: Arc<async_calls::PendingCalls>,
     async_poisoned: bool,
+    vcpus: u32,
+    #[allow(dead_code)]
+    cpl0_syscalls: bool,
 }
 
 struct AsyncDriveDropGuard<'a> {
@@ -3391,9 +4549,11 @@ impl Drop for AsyncDriveDropGuard<'_> {
 }
 
 impl Drop for AppSandbox {
-    /// Releases a `ReadStdin` waiting on a vCPU before the sandbox, which
-    /// is dropped first, has to stop that vCPU.
+    /// Stops the background SMP reactor and releases any `ReadStdin` waiting
+    /// on a vCPU before `sandbox` tears down.
     fn drop(&mut self) {
+        #[cfg(not(loom))]
+        drop(self.smp_reactor.take());
         self.config
             .stdin_cancel
             .0
@@ -3443,7 +4603,7 @@ impl AppSandbox {
     /// VM entries remain synchronous; an executor timeout cannot interrupt
     /// a CPU-bound guest. Use [`interrupt_handle`](Self::interrupt_handle).
     pub async fn run(&mut self, exec: impl Into<Exec>) -> Result<()> {
-        self.submit(exec)?;
+        self.submit_inner(exec, true)?;
         loop {
             match self.step().await? {
                 Yield::CallDone => return Ok(()),
@@ -3564,7 +4724,18 @@ impl AppSandbox {
         // call still pending must not keep that wait from being asked for.
         if self.config.net.needs_async_wait() {
             self.config.net.ack_all_ring_irqs();
+            #[cfg(not(loom))]
+            let yielded = self.config.enter_with_reactor(
+                &mut self.sandbox,
+                self.smp_reactor.as_ref(),
+                "step",
+                (),
+            )?;
+            #[cfg(loom)]
             let yielded = self.config.enter(&mut self.sandbox, "step", ())?;
+            if let Some(err) = self.async_calls.take_error() {
+                return Err(Error::Wait(err));
+            }
             if !matches!(self.note(yielded), Yield::Blocked { .. }) {
                 return Ok(yielded);
             }
@@ -3594,22 +4765,42 @@ impl AppSandbox {
         {
             false
         } else {
-            let mut wait_timer = timer::DeadlineTimer::default();
-            let woke = poll_fn(|cx| match self.async_calls.poll_batch(cx) {
-                std::task::Poll::Ready(res) => std::task::Poll::Ready(res.map(Some)),
-                std::task::Poll::Pending => match self.config.net.poll_stream_rings(cx) {
-                    Ok(Some(_ep)) => std::task::Poll::Ready(Ok(Some(async_calls::Wake::Timer))),
-                    Ok(None) => match deadline {
+            #[cfg(not(loom))]
+            let woke = if let Some(reactor) = &self.smp_reactor {
+                reactor.wait_batch(deadline).await.map_err(Error::Wait)?
+            } else {
+                let mut wait_timer = timer::DeadlineTimer::default();
+                poll_fn(|cx| match self.async_calls.poll_batch(cx) {
+                    std::task::Poll::Ready(res) => std::task::Poll::Ready(res.map(Some)),
+                    std::task::Poll::Pending => match self.config.net.poll_stream_rings(cx) {
+                        Ok(Some(_ep)) => std::task::Poll::Ready(Ok(Some(async_calls::Wake::Timer))),
+                        Ok(None) => match deadline {
+                            Some(dl) if wait_timer.poll_until(dl, cx).is_ready() => {
+                                std::task::Poll::Ready(Ok(None))
+                            }
+                            _ => std::task::Poll::Pending,
+                        },
+                        Err(err) => std::task::Poll::Ready(Err(err)),
+                    },
+                })
+                .await
+                .map_err(Error::Wait)?
+            };
+            #[cfg(loom)]
+            let woke = {
+                let mut wait_timer = timer::DeadlineTimer::default();
+                poll_fn(|cx| match self.async_calls.poll_batch(cx) {
+                    std::task::Poll::Ready(res) => std::task::Poll::Ready(res.map(Some)),
+                    std::task::Poll::Pending => match deadline {
                         Some(dl) if wait_timer.poll_until(dl, cx).is_ready() => {
                             std::task::Poll::Ready(Ok(None))
                         }
                         _ => std::task::Poll::Pending,
                     },
-                    Err(err) => std::task::Poll::Ready(Err(err)),
-                },
-            })
-            .await
-            .map_err(Error::Wait)?;
+                })
+                .await
+                .map_err(Error::Wait)?
+            };
             let Some(woke) = woke else {
                 return Ok(Yield::Blocked {
                     until: self.config.next_wakeup_at(),
@@ -3622,23 +4813,44 @@ impl AppSandbox {
             .pump_stopped_net_rings(&self.config.net, false)?;
         self.config.net.ack_all_ring_irqs();
         let result = if completed {
-            self.config.enter(
+            #[cfg(not(loom))]
+            let res = self.config.enter_with_reactor(
+                &mut self.sandbox,
+                self.smp_reactor.as_ref(),
+                "step_async",
+                (self.async_calls.take_batch(),),
+            );
+            #[cfg(loom)]
+            let res = self.config.enter(
                 &mut self.sandbox,
                 "step_async",
                 (self.async_calls.take_batch(),),
-            )
+            );
+            res
         } else {
-            self.config.enter(&mut self.sandbox, "step", ())
+            #[cfg(not(loom))]
+            let res = self.config.enter_with_reactor(
+                &mut self.sandbox,
+                self.smp_reactor.as_ref(),
+                "step",
+                (),
+            );
+            #[cfg(loom)]
+            let res = self.config.enter(&mut self.sandbox, "step", ());
+            res
         };
         match result {
             Ok(yielded) => {
                 if completed {
                     self.async_calls.delivered();
                 }
+                if let Some(err) = self.async_calls.take_error() {
+                    return Err(Error::Wait(err));
+                }
                 Ok(self.note(yielded))
             }
             Err(error) => {
-                if self.sandbox.status().is_poisoned() {
+                if self.sandbox.status().is_poisoned() || self.sandbox.status().is_unrecoverable() {
                     self.async_calls.clear();
                 }
                 Err(error)
@@ -3696,6 +4908,10 @@ impl AppSandbox {
     /// driver ([`Error::NoDriver`]), or already has a call in flight
     /// ([`Error::CallInFlight`]: the kernel serves one at a time).
     pub fn submit(&mut self, exec: impl Into<Exec>) -> Result<()> {
+        self.submit_inner(exec, false)
+    }
+
+    fn submit_inner(&mut self, exec: impl Into<Exec>, arm_reactor: bool) -> Result<()> {
         self.check_ready()?;
         self.ensure_running()?;
         // The kernel would reject it too (nothing reads /dev/hlcall);
@@ -3727,10 +4943,23 @@ impl AppSandbox {
                 Ok(())
             }
         };
+        #[cfg(not(loom))]
+        let reactor = arm_reactor.then_some(self.smp_reactor.as_ref()).flatten();
+        #[cfg(loom)]
+        let _ = arm_reactor;
         let yielded = match exec.into() {
             Exec::Code(code) => {
                 fits(code.len())?;
-                self.config.enter(&mut self.sandbox, "Exec", (code, env))?
+                #[cfg(not(loom))]
+                let y = self.config.enter_with_reactor(
+                    &mut self.sandbox,
+                    reactor,
+                    "Exec",
+                    (code, env),
+                )?;
+                #[cfg(loom)]
+                let y = self.config.enter(&mut self.sandbox, "Exec", (code, env))?;
+                y
             }
             Exec::File(path) => {
                 let code = std::fs::read_to_string(&path).map_err(|source| Error::Script {
@@ -3738,22 +4967,54 @@ impl AppSandbox {
                     source,
                 })?;
                 fits(code.len())?;
-                self.config.enter(&mut self.sandbox, "Exec", (code, env))?
+                #[cfg(not(loom))]
+                let y = self.config.enter_with_reactor(
+                    &mut self.sandbox,
+                    reactor,
+                    "Exec",
+                    (code, env),
+                )?;
+                #[cfg(loom)]
+                let y = self.config.enter(&mut self.sandbox, "Exec", (code, env))?;
+                y
             }
             // Dispatched under its own name so the driver runs the named
             // guest file (empty command → its conventional entrypoint)
             // rather than treating the payload as inline code.
             Exec::Guest(cmd) => {
                 fits(cmd.len())?;
-                self.config
-                    .enter(&mut self.sandbox, "GuestExec", (cmd, env))?
+                #[cfg(not(loom))]
+                let y = self.config.enter_with_reactor(
+                    &mut self.sandbox,
+                    reactor,
+                    "GuestExec",
+                    (cmd, env),
+                )?;
+                #[cfg(loom)]
+                let y = self
+                    .config
+                    .enter(&mut self.sandbox, "GuestExec", (cmd, env))?;
+                y
             }
             Exec::Call { function, input } => {
                 fits(function.len() + input.len())?;
-                self.config
-                    .enter(&mut self.sandbox, "Call", (function, input, env))?
+                #[cfg(not(loom))]
+                let y = self.config.enter_with_reactor(
+                    &mut self.sandbox,
+                    reactor,
+                    "Call",
+                    (function, input, env),
+                )?;
+                #[cfg(loom)]
+                let y = self
+                    .config
+                    .enter(&mut self.sandbox, "Call", (function, input, env))?;
+                y
             }
         };
+        if arm_reactor && let Some(err) = self.async_calls.take_error() {
+            return Err(Error::Wait(err));
+        }
         match self.note(yielded) {
             Yield::Blocked { .. } => {}
             terminal => self.pending = Some(terminal),
@@ -3801,7 +5062,13 @@ impl AppSandbox {
 
     /// Count [`dirty_bytes`](Self::dirty_bytes) from here.
     fn mark_clean(&mut self) -> Result<()> {
-        self.clean_scratch_bytes = self.sandbox.scratch_allocated_bytes()?;
+        self.clean_scratch_bytes = match self.sandbox.scratch_allocated_bytes() {
+            Ok(bytes) => bytes,
+            // The SMP backend keeps no single allocator to measure.
+            #[cfg(feature = "smp")]
+            Err(HyperlightError::UnsupportedSmpOperation) => 0,
+            Err(e) => return Err(e.into()),
+        };
         Ok(())
     }
 
@@ -3838,6 +5105,7 @@ impl AppSandbox {
     }
 
     fn check_snapshot(&self) -> Result<()> {
+        refuse_smp_snapshot(self.vcpus, "snapshot")?;
         self.check_ready()?;
         self.ensure_running()?;
         Ok(())
@@ -3928,6 +5196,7 @@ impl AppSandbox {
     /// restore of a snapshot that fits succeeds, guest function calls,
     /// snapshots and driving fail with `Error::Hyperlight(PoisonedSandbox)`.
     pub fn restore(&mut self, snapshot: Arc<Snapshot>) -> Result<()> {
+        refuse_smp_snapshot(self.vcpus, "restore")?;
         let recorded = snapshot_scratch_mb(&snapshot);
         self.async_poisoned = true;
         let sandbox = &mut self.sandbox;
@@ -3938,8 +5207,8 @@ impl AppSandbox {
         // from its own: known where the snapshot recorded it, unknown
         // where it did not.
         self.config.scratch_size = recorded.map(mb_to_bytes);
-        // The host sockets belong to the guest state just discarded; the
-        // restored guest re-creates the ones it holds on its resume entry.
+        // The host sockets and open handles belong to the guest state just
+        // discarded; the restored guest re-creates the ones it holds on its resume entry.
         self.config.hostfs.reset();
         self.config.net.reset();
         self.sandbox.bind_net_user_scratch(&self.config.net);
@@ -3960,6 +5229,7 @@ impl AppSandbox {
     /// [`restore`](Self::restore) with the snapshot read from `dir`, where
     /// [`snapshot_to`](Self::snapshot_to) or [`save_snapshot`] wrote it.
     pub fn restore_from(&mut self, dir: impl AsRef<Path>) -> Result<()> {
+        refuse_smp_snapshot(self.vcpus, "restore")?;
         self.restore(load_snapshot(dir)?)
     }
 
@@ -4103,6 +5373,60 @@ impl AppSandbox {
     pub fn listen_addr(&self, port: u16) -> Option<SocketAddr> {
         self.config.net.listen_addr(port)
     }
+
+    /// Return cumulative host call, per-port VM exit, MSI, and dormant-AP
+    /// counters for this Linux x86-64 KVM SMP sandbox.
+    #[cfg(all(feature = "smp", target_os = "linux", target_arch = "x86_64"))]
+    pub fn kvm_smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        Ok(self.sandbox.kvm_smp_exit_stats()?)
+    }
+
+    /// Return cumulative host call, per-port VM exit, IPI, and dormant-AP
+    /// counters for this Linux x86-64 MSHV SMP sandbox.
+    #[cfg(all(
+        feature = "smp",
+        feature = "mshv",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    pub fn mshv_smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        Ok(self.sandbox.mshv_smp_exit_stats()?)
+    }
+
+    /// Return cumulative host call, per-port VM exit, IPI, and dormant-AP
+    /// counters for this Windows x86-64 WHP SMP sandbox.
+    #[cfg(all(feature = "smp", target_os = "windows", target_arch = "x86_64"))]
+    pub fn whp_smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        Ok(self.sandbox.whp_smp_exit_stats()?)
+    }
+
+    /// Return cumulative host call, VM exit, SGI, and dormant-AP counters for
+    /// this macOS Apple Silicon HVF SMP sandbox.
+    #[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
+    pub fn hvf_smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        Ok(self.sandbox.hvf_smp_exit_stats()?)
+    }
+
+    /// Return cumulative SMP exit counters for this sandbox on the active
+    /// platform backend (`kvm_smp_exit_stats` / `mshv_smp_exit_stats` on Linux
+    /// x86-64; `whp_smp_exit_stats` on Windows x86-64; `hvf_smp_exit_stats` on
+    /// macOS Apple Silicon).
+    #[cfg(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    pub fn smp_exit_stats(&self) -> Result<KvmSmpExitStats> {
+        self.sandbox.smp_exit_stats().ok_or_else(|| {
+            HyperlightError::NotSupported {
+                reason: "SMP exit counters require a multi-vCPU sandbox",
+            }
+            .into()
+        })
+    }
 }
 
 /// Restore a sandbox from a saved snapshot — the [`SandboxBuilder::from_snapshot`]
@@ -4160,7 +5484,7 @@ fn restore_snapshot(
 
 // ── Tests ───────────────────────────────────────────────────────────────
 
-#[cfg(test)]
+#[cfg(all(test, not(loom)))]
 mod tests {
     use std::io::Write;
 
@@ -4893,6 +6217,267 @@ mod tests {
         );
     }
 
+    fn cmdline_of(entry: Option<&str>, mounts: Vec<Mount>) -> String {
+        make_guest_config(
+            entry,
+            64 << 20,
+            0,
+            0,
+            mounts,
+            None,
+            None,
+            None,
+            HostFunctionTable::default(),
+            Console::default(),
+        )
+        .unwrap()
+        .cmdline
+    }
+
+    #[test]
+    fn cmdline_separator_follows_kernel_params() {
+        let mount = || vec![Mount::rw("/tmp/share", "/mnt/host")];
+        assert_eq!(
+            cmdline_of(None, mount()),
+            "unikraft-hyperlight vfs.fstab=[0:/mnt/host:hostfs:0x0:immediate:mkmp] --"
+        );
+        assert_eq!(
+            cmdline_of(Some("/driver"), mount()),
+            "unikraft-hyperlight vfs.fstab=[0:/mnt/host:hostfs:0x0:immediate:mkmp] -- /driver"
+        );
+        assert_eq!(
+            cmdline_of(Some("/driver"), vec![]),
+            "unikraft-hyperlight /driver"
+        );
+        assert_eq!(cmdline_of(None, vec![]), "unikraft-hyperlight");
+    }
+
+    #[test]
+    fn vcpu_counts_are_checked_before_any_boot() {
+        let check = |n, restored, scratch| validate_vcpus(n, restored, false, scratch, None);
+        assert!(check(1, true, None).is_ok());
+        for bad in [0, 65, 9] {
+            assert!(matches!(check(bad, false, None), Err(Error::Vcpus { .. })));
+        }
+        assert!(matches!(check(2, true, None), Err(Error::Vcpus { .. })));
+        assert!(matches!(check(2, false, Some(0)), Err(Error::Vcpus { .. })));
+        let honest = check(2, false, Some(64));
+        if cfg!(all(
+            feature = "smp",
+            any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
+        )) {
+            assert!(honest.is_ok());
+        } else {
+            assert!(matches!(honest, Err(Error::Vcpus { .. })));
+        }
+    }
+
+    #[cfg(all(
+        feature = "smp-embedded-guest",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    fn the_embedded_smp_guest_never_boots_under_another_abi() {
+        for builder in [
+            SandboxBuilder::from_embedded_smp_cpl0()
+                .smp_cpl0_syscalls(false)
+                .vcpus(2),
+            SandboxBuilder::from_embedded_smp_cpl0()
+                .kernel("/nonexistent")
+                .vcpus(2),
+            SandboxBuilder::from_embedded_smp_cpl0(),
+            SandboxBuilder::from_embedded_smp_elf(),
+        ] {
+            assert!(matches!(builder.boot(), Err(Error::Vcpus { .. })));
+        }
+    }
+
+    #[test]
+    fn smp_snapshot_operations_are_refused_and_one_vcpu_is_not() {
+        assert!(refuse_smp_snapshot(1, "snapshot").is_ok());
+        for n in [2, 4, 8] {
+            assert!(matches!(
+                refuse_smp_snapshot(n, "restore"),
+                Err(Error::Vcpus { requested, .. }) if requested == n
+            ));
+        }
+    }
+
+    #[test]
+    fn the_cpl0_syscall_boot_is_explicit_and_never_falls_back() {
+        let check = |n, kernel| validate_vcpus(n, false, false, None, Some(kernel));
+        assert!(matches!(check(1, true), Err(Error::Vcpus { .. })));
+        assert!(matches!(check(2, false), Err(Error::Vcpus { .. })));
+        let ok = check(2, true);
+        if cfg!(all(
+            feature = "smp",
+            any(
+                all(target_os = "linux", target_arch = "x86_64"),
+                all(target_os = "windows", target_arch = "x86_64"),
+                all(target_os = "macos", target_arch = "aarch64")
+            )
+        )) {
+            assert!(ok.is_ok());
+        } else {
+            assert!(matches!(ok, Err(Error::Vcpus { .. })));
+        }
+    }
+
+    #[test]
+    fn an_smp_initrd_is_read_whole_or_refused() {
+        let dir = std::env::temp_dir().join(format!("hluk-initrd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, len: usize| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![7u8; len]).unwrap();
+            path
+        };
+        assert_eq!(smp_initrd_len(&file("fits", 100), 2, 100).unwrap(), 100);
+        for (name, len) in [("empty", 0), ("over", 101)] {
+            let err = smp_initrd_len(&file(name, len), 2, 100).unwrap_err();
+            assert!(matches!(err, Error::Vcpus { .. }));
+            assert!(err.to_string().contains("never truncated"), "{err}");
+        }
+        assert!(matches!(
+            smp_initrd_len(&dir, 2, 100),
+            Err(Error::Vcpus { .. })
+        ));
+        assert!(matches!(
+            smp_initrd_len(&dir.join("missing"), 2, 100),
+            Err(Error::Vcpus { .. })
+        ));
+        assert_eq!(SMP_INITRD_LOW_MAX, 17_547_264);
+        assert_eq!(SMP_INITRD_MAX, 268_435_456);
+        assert_eq!(smp_initrd_base(0), None);
+        assert_eq!(smp_initrd_base(1), Some(0xFEF0_0000));
+        assert_eq!(smp_initrd_base(17_547_264), Some(0xFEF0_0000));
+        assert_eq!(smp_initrd_base(17_547_265), Some(0x1_0000_0000));
+        assert_eq!(smp_initrd_base(42_508_800), Some(0x1_0000_0000));
+        assert_eq!(smp_initrd_base(42_512_384), Some(0x1_0000_0000));
+        assert_eq!(smp_initrd_base(71_413_760), Some(0x1_0000_0000));
+        assert_eq!(smp_initrd_base(268_435_456), Some(0x1_0000_0000));
+        assert_eq!(smp_initrd_base(268_435_457), None);
+        assert_eq!(smp_initrd_base(u64::MAX), None);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn sealed_smp_initrd_validation_enforces_bounds_and_exclusivity() {
+        assert!(validate_sealed_smp_initrd(1, false, false, None, SMP_INITRD_MAX).is_ok());
+        assert!(validate_sealed_smp_initrd(1, true, true, None, SMP_INITRD_MAX).is_ok());
+        for vcpus in [2, 4, 8] {
+            for len in [
+                1,
+                SMP_INITRD_LOW_MAX,
+                SMP_INITRD_LOW_MAX + 1,
+                SMP_INITRD_MAX,
+            ] {
+                assert!(
+                    validate_sealed_smp_initrd(vcpus, false, false, Some(len), SMP_INITRD_MAX)
+                        .is_ok()
+                );
+            }
+        }
+        for bad_len in [0, SMP_INITRD_MAX + 1] {
+            let err = validate_sealed_smp_initrd(2, false, false, Some(bad_len), SMP_INITRD_MAX)
+                .unwrap_err();
+            assert!(matches!(err, Error::Vcpus { requested: 2, .. }));
+            assert!(err.to_string().contains("never truncated"), "{err}");
+        }
+        for bad_vcpus in [0, 1] {
+            assert!(matches!(
+                validate_sealed_smp_initrd(bad_vcpus, false, false, Some(4096), SMP_INITRD_MAX),
+                Err(Error::Vcpus { requested, .. }) if requested == bad_vcpus
+            ));
+        }
+        assert!(matches!(
+            validate_sealed_smp_initrd(2, false, true, Some(4096), SMP_INITRD_MAX),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+        for vcpus in [1, 2] {
+            assert!(matches!(
+                validate_sealed_smp_initrd(vcpus, true, false, Some(4096), SMP_INITRD_MAX),
+                Err(Error::Vcpus { requested, .. }) if requested == vcpus
+            ));
+        }
+    }
+
+    #[cfg(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    ))]
+    #[test]
+    fn sealed_smp_initrd_builder_and_file_sealing_checks() {
+        let dir = std::env::temp_dir().join(format!("hluk-sealed-initrd-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = |name: &str, len: usize| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![0x5Au8; len]).unwrap();
+            path
+        };
+
+        let sealed = SealedSmpInitrd::new(&[0x5Au8; 64]).unwrap();
+        assert_eq!(sealed.orig_len(), 64);
+
+        // Refused on vcpus == 1 (default) and when combined with initrd(path).
+        assert!(matches!(
+            SandboxBuilder::from_kernel("/nonexistent")
+                .sealed_smp_initrd(sealed.clone())
+                .boot(),
+            Err(Error::Vcpus { requested: 1, .. })
+        ));
+        assert!(matches!(
+            SandboxBuilder::from_initrd("/nonexistent.cpio")
+                .vcpus(2)
+                .sealed_smp_initrd(sealed.clone())
+                .boot(),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+        assert!(matches!(
+            SandboxBuilder::from_kernel("/nonexistent")
+                .sealed_smp_initrd(sealed)
+                .initrd("/nonexistent.cpio")
+                .vcpus(2)
+                .boot(),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+
+        let fits = file("fits", 100);
+        let from_file = seal_smp_initrd_file(&fits, Some(100), 2, 100).unwrap();
+        assert_eq!(from_file.orig_len(), 100);
+        let changed = seal_smp_initrd_file(&fits, Some(99), 2, 100).unwrap_err();
+        assert!(matches!(changed, Error::Vcpus { requested: 2, .. }));
+        assert!(changed.to_string().contains("changed while it was read"));
+
+        for (name, len) in [("empty", 0), ("over", 101)] {
+            assert!(matches!(
+                seal_smp_initrd_file(&file(name, len), None, 2, 100),
+                Err(Error::Vcpus { requested: 2, .. })
+            ));
+        }
+        assert!(matches!(
+            seal_smp_initrd_file(&dir, None, 2, 100),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+        assert!(matches!(
+            seal_smp_initrd_file(&dir.join("missing"), None, 2, 100),
+            Err(Error::Vcpus { requested: 2, .. })
+        ));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn fstab_no_mounts_is_empty() {
         assert_eq!(fstab_arg(&[]).unwrap(), "");
@@ -4990,5 +6575,209 @@ mod tests {
         assert!(scan_cpio(&shell).runtime.is_none());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_cpio_reader_buffers_small_entries_skips_large_blobs_and_stops_early() {
+        struct CountingReader {
+            inner: std::io::Cursor<Vec<u8>>,
+            reads: usize,
+            seeks: usize,
+            bytes_read: usize,
+        }
+
+        impl std::io::Read for CountingReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.reads += 1;
+                let n = self.inner.read(buf)?;
+                self.bytes_read += n;
+                Ok(n)
+            }
+        }
+
+        impl std::io::Seek for CountingReader {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                self.seeks += 1;
+                self.inner.seek(pos)
+            }
+        }
+
+        let mut archive = Vec::new();
+        for i in 0..300 {
+            archive.extend_from_slice(&cpio_entry(&format!("usr/lib/py/m{i}.py"), b"x = 1\n"));
+        }
+        let big_blob = vec![0x7Fu8; 1024 * 1024];
+        archive.extend_from_slice(&cpio_entry("usr/lib/libbig.so", &big_blob));
+        archive.extend_from_slice(&cpio_entry("usr/local/bin/hl_pywarmdriver", b"ELF"));
+        for i in 0..200 {
+            archive.extend_from_slice(&cpio_entry(&format!("usr/share/doc/f{i}.txt"), &[0x41; 64]));
+        }
+        archive.extend_from_slice(&cpio_entry("etc/hluk-runtime", b"agent\n"));
+        archive.extend_from_slice(&cpio_trailer());
+
+        // Entry-only scan (`need_runtime = false`): buffers small entries, skips
+        // the 1 MiB blob via one seek, and stops immediately at `hl_pywarmdriver`.
+        let mut r_entry = std::io::BufReader::with_capacity(
+            CPIO_SCAN_BUF_LEN,
+            CountingReader {
+                inner: std::io::Cursor::new(archive.clone()),
+                reads: 0,
+                seeks: 0,
+                bytes_read: 0,
+            },
+        );
+        let scan_fast = scan_cpio_reader(&mut r_entry, false).unwrap();
+        assert_eq!(
+            scan_fast.entry.as_deref(),
+            Some("/usr/local/bin/hl_pywarmdriver")
+        );
+        assert_eq!(scan_fast.runtime, None);
+        assert!(
+            r_entry.get_ref().reads <= 4 && r_entry.get_ref().seeks == 1,
+            "expected buffered reads + 1 large-blob seek, got reads={} seeks={}",
+            r_entry.get_ref().reads,
+            r_entry.get_ref().seeks
+        );
+        assert!(
+            r_entry.get_ref().bytes_read <= 2 * CPIO_SCAN_BUF_LEN,
+            "expected large blob to be skipped unread, read {} bytes",
+            r_entry.get_ref().bytes_read
+        );
+
+        // Full scan (`need_runtime = true`): still skips the 1 MiB blob unread
+        // and picks up the trailing `etc/hluk-runtime` marker.
+        let mut r_full = std::io::BufReader::with_capacity(
+            CPIO_SCAN_BUF_LEN,
+            CountingReader {
+                inner: std::io::Cursor::new(archive),
+                reads: 0,
+                seeks: 0,
+                bytes_read: 0,
+            },
+        );
+        let scan_full = scan_cpio_reader(&mut r_full, true).unwrap();
+        assert_eq!(
+            scan_full.entry.as_deref(),
+            Some("/usr/local/bin/hl_pywarmdriver")
+        );
+        assert_eq!(scan_full.runtime.as_deref(), Some("agent"));
+        assert!(
+            r_full.get_ref().bytes_read <= 2 * CPIO_SCAN_BUF_LEN,
+            "expected 1 MiB blob skipped unread, read {} bytes",
+            r_full.get_ref().bytes_read
+        );
+    }
+
+    #[test]
+    fn cpio_scan_cache_upgrades_and_invalidates_when_archive_changes() {
+        let dir = test_dir("cpio-cache");
+        let filler_a = vec![0x55u8; 72 * 1024];
+        let path = write_cpio(
+            &dir,
+            "rootfs.cpio",
+            &[
+                ("usr/lib/blob.bin", &filler_a),
+                ("usr/local/bin/hl_pywarmdriver", b"ELF"),
+            ],
+        );
+
+        // First call (`need_runtime = false`) populates entry-only cache; second
+        // call (`need_runtime = true`) upgrades it without losing entry or marker.
+        assert_eq!(
+            driver_entry(&path).as_deref(),
+            Some("/usr/local/bin/hl_pywarmdriver")
+        );
+        assert_eq!(default_scratch_mb(&path), 256);
+        assert_eq!(
+            resolve_scratch_and_entry(Some(&path), Some(128), None, false),
+            (128, Some("/usr/local/bin/hl_pywarmdriver".to_string()))
+        );
+
+        // Replacing/modifying the archive invalidates the cached scan.
+        let filler_b = vec![0xAAu8; 80 * 1024];
+        let _ = write_cpio(
+            &dir,
+            "rootfs.cpio",
+            &[
+                ("usr/lib/blob.bin", &filler_b),
+                ("usr/local/bin/hl_pywarmdriver", b"ELF"),
+                ("etc/hluk-runtime", b"agent\n"),
+            ],
+        );
+        assert_eq!(default_scratch_mb(&path), 1536);
+
+        // `cpio_cache_key` normalizes relative paths to absolute paths so
+        // identically-named relative paths in distinct directories cannot collide.
+        let key_abs = cpio_cache_key(&path).unwrap();
+        assert!(key_abs.path.is_absolute());
+        let rel_name = format!("target/hl-rel-cache-{}.cpio", std::process::id());
+        let rel_path = Path::new(&rel_name);
+        if let Some(parent) = rel_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        std::fs::copy(&path, rel_path).unwrap();
+        let key_rel = cpio_cache_key(rel_path).unwrap();
+        let _ = std::fs::remove_file(rel_path);
+        assert!(key_rel.path.is_absolute());
+        assert_eq!(key_rel.path, std::path::absolute(rel_path).unwrap());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_cpio_reader_rejects_zero_and_oversized_namesize_without_allocating() {
+        for bad_namesize in ["00000000", "00001001", "FFFFFFFF"] {
+            let mut raw = Vec::with_capacity(128);
+            raw.extend_from_slice(b"070701");
+            for _ in 0..11 {
+                raw.extend_from_slice(b"00000000");
+            }
+            raw.extend_from_slice(bad_namesize.as_bytes());
+            raw.extend_from_slice(b"00000000");
+            assert_eq!(raw.len(), 110);
+            raw.extend_from_slice(b"usr/local/bin/hl_pydriver\0");
+
+            let mut reader =
+                std::io::BufReader::with_capacity(CPIO_SCAN_BUF_LEN, std::io::Cursor::new(raw));
+            assert!(
+                scan_cpio_reader(&mut reader, true).is_none(),
+                "expected bad c_namesize={bad_namesize} to be rejected"
+            );
+        }
+    }
+
+    #[allow(dead_code)]
+    type CapturedHostFn = Box<
+        dyn Fn(
+                hyperlight_host::func::Values,
+            ) -> hyperlight_host::Result<hyperlight_host::func::Value>
+            + Send
+            + Sync,
+    >;
+
+    #[derive(Default)]
+    #[allow(dead_code)]
+    struct CallMap(std::collections::HashMap<String, CapturedHostFn>);
+
+    impl hyperlight_host::func::Registerable for CallMap {
+        fn register_host_function<Args, Output>(
+            &mut self,
+            name: &str,
+            hf: impl Into<hyperlight_host::func::HostFunction<Output, Args>>,
+        ) -> hyperlight_host::Result<()>
+        where
+            Args: hyperlight_host::func::ValueTuple,
+            Output: hyperlight_host::func::ValueTuple,
+        {
+            let hf = hf.into();
+            self.0.insert(
+                name.to_string(),
+                Box::new(move |args| {
+                    let mut out = hf.call(Args::from_value(args)?)?.into_value();
+                    Ok(out.pop().expect("single return value"))
+                }),
+            );
+            Ok(())
+        }
     }
 }

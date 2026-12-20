@@ -46,6 +46,11 @@ fuzzing = []
 # and `net_*` handlers, and stopped-machine live move) on Linux x86-64 (KVM
 # and `--features mshv`), Windows x86-64 WHP, and macOS Apple Silicon HVF.
 smp = []
+# `hluk run --smp-cpl0` / `--smp-elf`: embeds the pinned SMP guest ELF
+# (`HLUK_SMP_CPL0_ELF` on Linux/Windows x86-64; `HLUK_SMP_ARM64_ELF` or
+# `HLUK_SMP_CPL0_ELF` on macOS Apple Silicon, or `kernel/.build/elfloader_hyperlight-smp-<arch>`),
+# verified by SHA-256 and size in `build.rs` (see `docs/smp.md`).
+smp-embedded-guest = ["smp"]
 
 [dependencies]
 anyhow = "1"

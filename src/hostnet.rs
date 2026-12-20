@@ -3714,7 +3714,6 @@ impl Net {
         }
     }
 
-    #[allow(dead_code)]
     pub(crate) fn detach_all_rings(&self) {
         #[cfg(not(loom))]
         self.linger_worker.clear();

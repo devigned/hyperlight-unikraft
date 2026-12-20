@@ -33,7 +33,87 @@ fn kernel() -> String {
 /// its rootfs is fetched) and so the templates match the binary's release.
 const TEMPLATES: &str = "templates";
 
+// The SMP guest ELF a `smp-embedded-guest` build embeds for `--smp-cpl0` /
+// `--smp-elf`: the pinned SMP elfloader for the target architecture, verified
+// by SHA-256 and size (`HLUK_SMP_CPL0_ELF` on Linux/Windows x86-64;
+// `HLUK_SMP_ARM64_ELF` or `HLUK_SMP_CPL0_ELF` on macOS aarch64); see
+// docs/smp.md.
+include!("src/smp_guest_pin.rs");
+
+/// Copy the target's SMP guest to `$OUT_DIR/smp-cpl0.elf` once its digest and
+/// size match the pin; checks `HLUK_SMP_ARM64_ELF` / `HLUK_SMP_CPL0_ELF` first
+/// and falls back to `kernel/.build/elfloader_hyperlight-smp-<arch>` (built by
+/// `just build-smp-kernel`).
+fn embed_smp_guest_elf(is_arm64: bool) {
+    let manifest_dir = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
+    let (expected_sha, expected_size, env_hint, fallback_rel) = if is_arm64 {
+        println!("cargo:rerun-if-env-changed=HLUK_SMP_ARM64_ELF");
+        println!("cargo:rerun-if-env-changed=HLUK_SMP_CPL0_ELF");
+        (
+            SMP_ARM64_ELF_SHA256,
+            SMP_ARM64_ELF_SIZE,
+            "HLUK_SMP_ARM64_ELF (or HLUK_SMP_CPL0_ELF)",
+            "kernel/.build/elfloader_hyperlight-smp-arm64",
+        )
+    } else {
+        println!("cargo:rerun-if-env-changed=HLUK_SMP_CPL0_ELF");
+        (
+            SMP_CPL0_ELF_SHA256,
+            SMP_CPL0_ELF_SIZE,
+            "HLUK_SMP_CPL0_ELF",
+            "kernel/.build/elfloader_hyperlight-smp-x86_64",
+        )
+    };
+    let env_path = if is_arm64 {
+        std::env::var_os("HLUK_SMP_ARM64_ELF").or_else(|| std::env::var_os("HLUK_SMP_CPL0_ELF"))
+    } else {
+        std::env::var_os("HLUK_SMP_CPL0_ELF")
+    }
+    .map(PathBuf::from);
+    let path = match env_path {
+        Some(p) => p,
+        None => {
+            let fallback = manifest_dir.join(fallback_rel);
+            println!("cargo:rerun-if-changed={}", fallback.display());
+            if fallback.exists() {
+                fallback
+            } else {
+                panic!(
+                    "the `smp-embedded-guest` feature embeds the pinned SMP guest ELF \
+                     (sha256 {expected_sha}): run `just build-smp-kernel` to populate \
+                     `{fallback_rel}`, or set {env_hint} to that file"
+                );
+            }
+        }
+    };
+    println!("cargo:rerun-if-changed={}", path.display());
+    let bytes = fs::read(&path).unwrap_or_else(|e| panic!("{env_hint} {}: {e}", path.display()));
+    let got: String = Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    assert!(
+        bytes.len() == expected_size && got == expected_sha,
+        "{} ({}) is {} bytes, sha256 {got}; expected {expected_size} bytes, \
+         sha256 {expected_sha}",
+        env_hint,
+        path.display(),
+        bytes.len()
+    );
+    let out = PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("smp-cpl0.elf");
+    fs::write(out, bytes).unwrap();
+}
+
 fn main() {
+    if std::env::var_os("CARGO_FEATURE_SMP_EMBEDDED_GUEST").is_some() {
+        let os = std::env::var("CARGO_CFG_TARGET_OS");
+        let arch = std::env::var("CARGO_CFG_TARGET_ARCH");
+        match (os.as_deref(), arch.as_deref()) {
+            (Ok("linux" | "windows"), Ok("x86_64")) => embed_smp_guest_elf(false),
+            (Ok("macos"), Ok("aarch64")) => embed_smp_guest_elf(true),
+            _ => {}
+        }
+    }
     let path = kernel();
     println!("cargo:rerun-if-changed={path}");
     println!("cargo:rerun-if-changed=build.rs");
