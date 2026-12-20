@@ -51,6 +51,13 @@ smp = []
 # `HLUK_SMP_CPL0_ELF` on macOS Apple Silicon, or `kernel/.build/elfloader_hyperlight-smp-<arch>`),
 # verified by SHA-256 and size in `build.rs` (see `docs/smp.md`).
 smp-embedded-guest = ["smp"]
+# ELF64 `ET_CORE` guest crash dumps (`SandboxBuilder::guest_core_dump`,
+# `AppSandbox::generate_crashdump`, `AppSandbox::generate_crashdump_to_dir`,
+# and `hluk run --core-dump` / `--crashdump-dir`).
+crashdump = ["hyperlight-host/crashdump"]
+# Multi-thread all-stop GDB Remote Serial Protocol stub in debug builds
+# (`SandboxBuilder::guest_debug_port` and `hluk run --gdb`).
+gdb = ["hyperlight-host/gdb"]
 
 [dependencies]
 anyhow = "1"

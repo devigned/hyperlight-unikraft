@@ -3364,6 +3364,46 @@ fn sealed_initrd_orig_len(slot: &SealedInitrdSlot) -> Option<u64> {
     }
 }
 
+fn apply_debug_options(
+    builder: VmBuilder,
+    guest_core_dump: Option<bool>,
+    guest_debug_port: Option<u16>,
+) -> VmBuilder {
+    #[cfg(all(
+        feature = "crashdump",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let builder = match guest_core_dump {
+        Some(enabled) => builder.guest_core_dump(enabled),
+        None => builder,
+    };
+    #[cfg(not(all(
+        feature = "crashdump",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let _ = guest_core_dump;
+
+    #[cfg(all(
+        feature = "gdb",
+        debug_assertions,
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let builder = match guest_debug_port {
+        Some(port) => {
+            builder.guest_debug_info(hyperlight_host::sandbox::config::DebugInfo { port })
+        }
+        None => builder,
+    };
+    #[cfg(not(all(
+        feature = "gdb",
+        debug_assertions,
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    let _ = guest_debug_port;
+
+    builder
+}
+
 #[cfg_attr(
     not(all(
         feature = "smp",
@@ -3393,6 +3433,8 @@ struct SmpBuildSpec<'a> {
     listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    guest_core_dump: Option<bool>,
+    guest_debug_port: Option<u16>,
     console: Console,
 }
 
@@ -3523,6 +3565,7 @@ fn build_or_restore_kvm_smp(
     if let Some(level) = spec.guest_log_level {
         builder = builder.guest_log_level(level);
     }
+    builder = apply_debug_options(builder, spec.guest_core_dump, spec.guest_debug_port);
     let builder = builder
         .host_functions(functions)
         .stopped_move_profile(
@@ -3688,6 +3731,8 @@ fn assemble_sandbox(
     listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    guest_core_dump: Option<bool>,
+    guest_debug_port: Option<u16>,
     console: Console,
 ) -> Result<(VmBuilder, GuestConfig)> {
     let scratch_size = mb_to_bytes(scratch_mb);
@@ -3703,6 +3748,7 @@ fn assemble_sandbox(
     if let Some(level) = guest_log_level {
         builder = builder.guest_log_level(level);
     }
+    builder = apply_debug_options(builder, guest_core_dump, guest_debug_port);
 
     // Permit the guest to touch the MSRs the Unikraft kernel programs
     builder = apply_guest_msrs(builder)?;
@@ -3797,6 +3843,8 @@ pub struct SandboxBuilder {
     echo_output: bool,
     console_terminal: bool,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    guest_core_dump: Option<bool>,
+    guest_debug_port: Option<u16>,
     on_interrupt_handle: Option<InterruptHandleHook>,
     vcpus: u32,
     smp_timeout: Duration,
@@ -3834,6 +3882,8 @@ impl SandboxBuilder {
             echo_output: true,
             console_terminal: false,
             guest_log_level: None,
+            guest_core_dump: None,
+            guest_debug_port: None,
             on_interrupt_handle: None,
             vcpus: 1,
             smp_timeout: DEFAULT_SMP_TIMEOUT,
@@ -4252,6 +4302,32 @@ impl SandboxBuilder {
         self
     }
 
+    /// Enable or disable ELF64 `ET_CORE` guest core dump generation on
+    /// unexpected guest faults and explicit
+    /// [`AppSandbox::generate_crashdump`] calls.
+    #[cfg(all(
+        feature = "crashdump",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn guest_core_dump(mut self, enabled: bool) -> Self {
+        self.guest_core_dump = Some(enabled);
+        self
+    }
+
+    /// Bind Hyperlight's all-stop GDB Remote Serial Protocol stub to
+    /// `localhost:port` for this fresh-boot sandbox (single-vCPU or `2..=8`
+    /// vCPUs).  Refused with [`Error::SnapshotSettings`] when restoring a
+    /// snapshot.
+    #[cfg(all(
+        feature = "gdb",
+        debug_assertions,
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn guest_debug_port(mut self, port: u16) -> Self {
+        self.guest_debug_port = Some(port);
+        self
+    }
+
     /// Hand `f` the sandbox's interrupt handle (the one
     /// [`AppSandbox::interrupt_handle`] returns) as soon as the sandbox
     /// exists, before [`boot`](Self::boot) returns.  From a snapshot, that
@@ -4318,6 +4394,8 @@ impl SandboxBuilder {
             echo_output,
             console_terminal,
             guest_log_level,
+            guest_core_dump,
+            guest_debug_port,
             on_interrupt_handle,
             vcpus,
             smp_timeout,
@@ -4350,7 +4428,11 @@ impl SandboxBuilder {
 
         let restored = snapshot.is_some();
         if restored
-            && (kernel.is_some() || initrd.is_some() || entry.is_some() || scratch_mb.is_some())
+            && (kernel.is_some()
+                || initrd.is_some()
+                || entry.is_some()
+                || scratch_mb.is_some()
+                || guest_debug_port.is_some())
         {
             return Err(Error::SnapshotSettings);
         }
@@ -4374,6 +4456,7 @@ impl SandboxBuilder {
                     listen_redirect,
                     host_functions,
                     guest_log_level,
+                    guest_core_dump,
                     Console::new(output_limit, echo_output, console_terminal),
                 )?;
                 if let Some(on) = profile {
@@ -4416,6 +4499,8 @@ impl SandboxBuilder {
                             listen_redirect,
                             host_functions,
                             guest_log_level,
+                            guest_core_dump,
+                            guest_debug_port,
                             console: Console::new(output_limit, echo_output, console_terminal),
                         },
                         SmpBuildMode::FreshBoot,
@@ -4441,6 +4526,8 @@ impl SandboxBuilder {
                         listen_redirect,
                         host_functions,
                         guest_log_level,
+                        guest_core_dump,
+                        guest_debug_port,
                         Console::new(output_limit, echo_output, console_terminal),
                     )?;
                     // Before the boot: the kernel fetches the environment once
@@ -4568,6 +4655,8 @@ impl SandboxBuilder {
             echo_output,
             console_terminal,
             guest_log_level,
+            guest_core_dump,
+            guest_debug_port,
             on_interrupt_handle,
             vcpus,
             smp_timeout,
@@ -4673,6 +4762,8 @@ impl SandboxBuilder {
                 listen_redirect,
                 host_functions,
                 guest_log_level,
+                guest_core_dump,
+                guest_debug_port,
                 console: Console::new(output_limit, echo_output, console_terminal),
             },
             SmpBuildMode::RestorePaused {
@@ -6258,6 +6349,26 @@ impl AppSandbox {
             .into()
         })
     }
+
+    /// Write an ELF64 `ET_CORE` crash dump of all initialized vCPUs (`tid = 1..=N`)
+    /// to `HYPERLIGHT_CORE_DUMP_DIR` (or the system temporary directory when unset).
+    #[cfg(all(
+        feature = "crashdump",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn generate_crashdump(&mut self) -> Result<()> {
+        Ok(self.sandbox.generate_crashdump()?)
+    }
+
+    /// Write an ELF64 `ET_CORE` crash dump of all initialized vCPUs (`tid = 1..=N`)
+    /// to `dir`.
+    #[cfg(all(
+        feature = "crashdump",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    pub fn generate_crashdump_to_dir(&mut self, dir: impl Into<PathBuf>) -> Result<()> {
+        Ok(self.sandbox.generate_crashdump_to_dir(dir)?)
+    }
 }
 
 /// Restore a sandbox from a saved snapshot — the [`SandboxBuilder::from_snapshot`]
@@ -6277,6 +6388,7 @@ fn restore_snapshot(
     listen_redirect: Option<IpAddr>,
     host_functions: HostFunctionTable,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
+    guest_core_dump: Option<bool>,
     console: Console,
 ) -> Result<(Sandbox, GuestConfig)> {
     // The snapshot's own layout sizes the guest; the config carries the
@@ -6308,6 +6420,7 @@ fn restore_snapshot(
     if let Some(level) = guest_log_level {
         builder = builder.guest_log_level(level);
     }
+    builder = apply_debug_options(builder, guest_core_dump, None);
 
     let sandbox = builder.build()?;
     Ok((sandbox, config))
@@ -7312,6 +7425,29 @@ mod tests {
     #[test]
     fn fstab_no_mounts_is_empty() {
         assert_eq!(fstab_arg(&[]).unwrap(), "");
+    }
+
+    #[cfg(all(
+        feature = "crashdump",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn builder_records_guest_core_dump_setting() {
+        let off = SandboxBuilder::from_initrd("/nonexistent.cpio").guest_core_dump(false);
+        assert_eq!(off.guest_core_dump, Some(false));
+        let on = SandboxBuilder::from_initrd("/nonexistent.cpio").guest_core_dump(true);
+        assert_eq!(on.guest_core_dump, Some(true));
+    }
+
+    #[cfg(all(
+        feature = "gdb",
+        debug_assertions,
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn builder_records_guest_debug_port() {
+        let b = SandboxBuilder::from_initrd("/nonexistent.cpio").guest_debug_port(9123);
+        assert_eq!(b.guest_debug_port, Some(9123));
     }
 
     #[test]

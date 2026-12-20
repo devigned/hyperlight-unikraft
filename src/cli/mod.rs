@@ -176,6 +176,23 @@ pub struct RunArgs {
     #[arg(long)]
     profile: bool,
 
+    /// Write an ELF64 `ET_CORE` core dump (`hl_core_*.elf`) on unexpected
+    /// guest faults, to $HYPERLIGHT_CORE_DUMP_DIR or the system temporary
+    /// directory (needs a `crashdump` build on x86_64 or aarch64).
+    #[arg(long = "core-dump")]
+    pub(crate) core_dump: bool,
+
+    /// Write ELF64 `ET_CORE` guest core dumps (`hl_core_*.elf`) on unexpected
+    /// guest faults into DIR (needs a `crashdump` build on x86_64 or aarch64).
+    #[arg(long = "crashdump-dir", value_name = "DIR")]
+    pub(crate) crashdump_dir: Option<PathBuf>,
+
+    /// Listen on localhost:PORT with Hyperlight's all-stop GDB stub (fresh
+    /// boot only; needs a debug build with the `gdb` feature on x86_64 or
+    /// aarch64).
+    #[arg(long, value_name = "PORT", conflicts_with = "warm")]
+    pub(crate) gdb: Option<u16>,
+
     /// Mount a host directory into the guest filesystem.
     /// Format: HOST:GUEST[:ro] (e.g. /tmp/share:/mnt or /data:/mnt/data:ro).
     #[arg(long = "mount", value_name = "HOST:GUEST[:ro]")]
@@ -1257,9 +1274,42 @@ fn embedded_smp_cpl0_builder(rootfs: Option<&Path>) -> CliResult<SandboxBuilder>
     }
 }
 
+/// Refuse `--core-dump`, `--crashdump-dir`, or `--gdb` when this build lacks
+/// the matching feature, or when a manifest asks for a warm snapshot under `--gdb`.
+fn check_debug_request(args: &RunArgs, manifest: Option<&Manifest>) -> CliResult<()> {
+    if (args.core_dump || args.crashdump_dir.is_some())
+        && !cfg!(all(
+            feature = "crashdump",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        ))
+    {
+        return Err(
+            "--core-dump / --crashdump-dir: this build has no crashdump support \
+                    (needs the `crashdump` feature on x86_64 or aarch64)"
+                .into(),
+        );
+    }
+    if args.gdb.is_some() {
+        if !cfg!(all(
+            feature = "gdb",
+            debug_assertions,
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
+            return Err("--gdb: this build has no GDB stub \
+                        (needs a debug build with the `gdb` feature on x86_64 or aarch64)"
+                .into());
+        }
+        if !args.cold && manifest.is_some_and(|m| m.run.warm) {
+            return Err("--gdb boots fresh: pass --cold or drop the manifest's warm".into());
+        }
+    }
+    Ok(())
+}
+
 pub async fn run(args: RunArgs) -> CliResult<()> {
     // A project's manifest may set the count, so its check waits for it.
     let mut smp_cpl0 = if args.kernel.is_some() || args.initrd.is_some() || args.runtime.is_some() {
+        check_debug_request(&args, None)?;
         check_smp_request(&args, None)?
     } else {
         false
@@ -1279,6 +1329,7 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
         rootfs = Some(rootfs::ensure_initrd(&registry::runtime_image(runtime), false)?.0);
     } else if !explicit {
         let m = Manifest::load(&Manifest::locate(args.file.as_deref())?)?;
+        check_debug_request(&args, Some(&m))?;
         smp_cpl0 = check_smp_request(&args, Some(&m))?;
         if args.build {
             run_build(&m, false)?;
@@ -1375,9 +1426,9 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
     };
 
     // Refused above, before anything was resolved; an implicit warm run
-    // (a runtime image) boots cold at more than one vCPU.
+    // (a runtime image) boots cold at more than one vCPU or under --gdb.
     let cpus = requested_cpus(&args, manifest.as_ref());
-    let warm = warm && cpus == 1;
+    let warm = warm && cpus == 1 && args.gdb.is_none();
 
     // Memory: the flag (`max` is what the container's memory limit
     // leaves), else the manifest's, else the size the runtime image is
@@ -1519,6 +1570,24 @@ pub async fn run(args: RunArgs) -> CliResult<()> {
     builder = builder.mounts(mounts).vcpus(cpus);
     if args.profile {
         builder = builder.profile(true);
+    }
+    #[cfg(all(
+        feature = "crashdump",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    {
+        let enable_dump = args.core_dump
+            || args.crashdump_dir.is_some()
+            || std::env::var_os("HYPERLIGHT_CORE_DUMP_DIR").is_some();
+        builder = builder.guest_core_dump(enable_dump);
+    }
+    #[cfg(all(
+        feature = "gdb",
+        debug_assertions,
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    if let Some(port) = args.gdb {
+        builder = builder.guest_debug_port(port);
     }
     if let Some(policy) = policy {
         builder = builder.network(policy);
@@ -1817,6 +1886,39 @@ mod tests {
         } else {
             let two = run_args(&["--initrd", "x", "--smp-elf", "--cpus", "2"]);
             assert!(matches!(check_smp_request(&two, None), Ok(true)));
+        }
+    }
+
+    #[test]
+    fn debug_flags_are_checked_before_resolution() {
+        let dump = run_args(&["--initrd", "x", "--core-dump"]);
+        assert!(dump.core_dump);
+        let dump_dir = run_args(&["--initrd", "x", "--crashdump-dir", "/tmp/cores"]);
+        assert_eq!(
+            dump_dir.crashdump_dir.as_deref(),
+            Some(Path::new("/tmp/cores"))
+        );
+        if cfg!(all(
+            feature = "crashdump",
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
+            assert!(check_debug_request(&dump, None).is_ok());
+            assert!(check_debug_request(&dump_dir, None).is_ok());
+        } else {
+            assert!(check_debug_request(&dump, None).is_err());
+            assert!(check_debug_request(&dump_dir, None).is_err());
+        }
+
+        let gdb = run_args(&["--initrd", "x", "--gdb", "9123"]);
+        assert_eq!(gdb.gdb, Some(9123));
+        if cfg!(all(
+            feature = "gdb",
+            debug_assertions,
+            any(target_arch = "x86_64", target_arch = "aarch64")
+        )) {
+            assert!(check_debug_request(&gdb, None).is_ok());
+        } else {
+            assert!(check_debug_request(&gdb, None).is_err());
         }
     }
 
