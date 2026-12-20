@@ -119,7 +119,6 @@ impl HostFs {
 
     /// True iff zero guest file handles, zero guest directory handles, and zero
     /// synchronous or asynchronous `fs_*` operations are currently open or in flight.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_quiesced(&self) -> bool {
         self.accounting.open_files.load(Ordering::Acquire) == 0
             && self.accounting.open_dirs.load(Ordering::Acquire) == 0

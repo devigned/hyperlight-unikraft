@@ -363,7 +363,6 @@ pub(crate) trait SharedInboxExt {
     #[cfg(test)]
     fn cancel_id(&self, id: u64);
     fn cancel_batch(&self, count: usize, cancelled: &[u64]) -> Result<(), String>;
-    #[allow(dead_code)]
     fn clear_inbox(&self);
     fn retire_in_flight_step(&self);
 }

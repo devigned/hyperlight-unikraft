@@ -72,7 +72,10 @@ pub type SealedSmpInitrd = SealedWhpSmpInitrd;
 /// (`SealedHvfSmpInitrd` on macOS Apple Silicon).
 #[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
 pub type SealedSmpInitrd = SealedHvfSmpInitrd;
-pub use hyperlight_host::{HostFunctions, KvmSmpExitStats, sandbox::snapshot::Snapshot};
+pub use hyperlight_host::{
+    FrozenContinuation, HostFunctions, KvmSmpExitStats, PAUSED_MACHINE_FORMAT_VERSION,
+    PausedBackendKind, StoppedMoveGuestProfile, sandbox::snapshot::Snapshot,
+};
 
 #[cfg(all(
     feature = "smp",
@@ -194,7 +197,6 @@ impl From<SealedKvmSmpInitrd> for SealedSmpInitrd {
     }
 }
 
-#[allow(dead_code)]
 fn kvm_stopped_move_supported() -> bool {
     #[cfg(all(
         feature = "smp",
@@ -217,6 +219,74 @@ fn kvm_stopped_move_supported() -> bool {
     #[cfg(not(all(feature = "smp", target_os = "linux", target_arch = "x86_64")))]
     {
         false
+    }
+}
+
+fn expected_paused_backend_kind() -> Result<PausedBackendKind> {
+    #[cfg(all(
+        feature = "smp",
+        feature = "mshv",
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        Ok(if linux_mshv_active() {
+            PausedBackendKind::MshvX86_64
+        } else {
+            PausedBackendKind::KvmX86_64
+        })
+    }
+    #[cfg(all(
+        feature = "smp",
+        not(feature = "mshv"),
+        target_os = "linux",
+        target_arch = "x86_64"
+    ))]
+    {
+        Ok(PausedBackendKind::KvmX86_64)
+    }
+    #[cfg(all(feature = "smp", target_os = "macos", target_arch = "aarch64"))]
+    {
+        Ok(PausedBackendKind::HvfAarch64)
+    }
+    #[cfg(all(feature = "smp", target_os = "windows", target_arch = "x86_64"))]
+    {
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move is not supported on WHP",
+        }
+        .into())
+    }
+    #[cfg(not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+        )
+    )))]
+    {
+        Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires a KVM, MSHV, or HVF SMP sandbox",
+        }
+        .into())
+    }
+}
+
+fn validate_paused_backend_kind(
+    paused: &PausedMachine,
+    expected: PausedBackendKind,
+    mismatch_reason: &'static str,
+) -> Result<()> {
+    match paused.backend_kind() {
+        Some(actual) if actual == expected => Ok(()),
+        Some(_) => Err(HyperlightError::InvalidPausedMachine {
+            reason: mismatch_reason,
+        }
+        .into()),
+        None => Err(HyperlightError::InvalidPausedMachine {
+            reason: "PausedMachine payload already taken",
+        }
+        .into()),
     }
 }
 
@@ -540,6 +610,35 @@ mod smp_guest_pin {
 pub use smp_guest_pin::{
     SMP_ARM64_ELF_SHA256, SMP_ARM64_ELF_SIZE, SMP_CPL0_ELF_SHA256, SMP_CPL0_ELF_SIZE,
 };
+
+/// Stopped-machine move profile approving the pinned unified CPL0
+/// `elfloader_hyperlight-x86_64` ([`SMP_CPL0_ELF_SHA256`], [`SMP_CPL0_ELF_SIZE`]).
+pub const SMP_CPL0_STOPPED_MOVE_PROFILE: StoppedMoveGuestProfile =
+    StoppedMoveGuestProfile::from_elf_sha256(smp_guest_pin::SMP_CPL0_ELF_SHA256_BYTES);
+
+/// Stopped-machine move profile approving the pinned AArch64 SMP
+/// `elfloader_hyperlight-arm64` ([`SMP_ARM64_ELF_SHA256`], [`SMP_ARM64_ELF_SIZE`]).
+pub const SMP_ARM64_STOPPED_MOVE_PROFILE: StoppedMoveGuestProfile =
+    StoppedMoveGuestProfile::from_elf_sha256(smp_guest_pin::SMP_ARM64_ELF_SHA256_BYTES);
+
+#[cfg(any(
+    all(test, not(any(loom, hluk_loom))),
+    all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64"),
+        )
+    )
+))]
+const fn default_stopped_move_profile() -> StoppedMoveGuestProfile {
+    if cfg!(target_arch = "aarch64") {
+        SMP_ARM64_STOPPED_MOVE_PROFILE
+    } else {
+        SMP_CPL0_STOPPED_MOVE_PROFILE
+    }
+}
 
 #[cfg(target_arch = "aarch64")]
 static KERNEL: &[u8] = include_bytes!("../kernel/elfloader_hyperlight-arm64");
@@ -2799,6 +2898,44 @@ impl GuestConfig {
     fn can_wake(&self) -> bool {
         self.next_wakeup_at().is_some() || self.net.has_waitable() || self.net.has_reactor_work()
     }
+
+    /// True iff zero `HostFs` handles/in-flight ops, zero `SocketTable`
+    /// descriptors/waiters, and zero pending asynchronous host calls exist.
+    pub(crate) fn is_quiesced(&self) -> bool {
+        self.hostfs.is_quiesced()
+            && self.net.is_quiesced()
+            && !self
+                .async_inbox
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_pending()
+    }
+
+    /// Build the external-resource quiescence guard wired into `hyperlight_host::SandboxBuilder`.
+    #[cfg_attr(
+        not(any(
+            all(test, not(loom)),
+            all(
+                feature = "smp",
+                any(
+                    all(target_os = "linux", target_arch = "x86_64"),
+                    all(target_os = "windows", target_arch = "x86_64"),
+                    all(target_os = "macos", target_arch = "aarch64")
+                )
+            )
+        )),
+        allow(dead_code)
+    )]
+    pub(crate) fn quiescence_guard(&self) -> Arc<dyn Fn() -> bool + Send + Sync> {
+        let hostfs = self.hostfs.clone();
+        let net = self.net.clone();
+        let inbox = self.async_inbox.clone();
+        Arc::new(move || {
+            hostfs.is_quiesced()
+                && net.is_quiesced()
+                && !inbox.lock().unwrap_or_else(|e| e.into_inner()).is_pending()
+        })
+    }
 }
 
 // ── CPIO helpers (private) ─────────────────────────────────────────────
@@ -3248,8 +3385,8 @@ struct SmpBuildSpec<'a> {
     scratch_mb: usize,
     vcpus: u32,
     timeout: Duration,
-    #[allow(dead_code)]
     cpl0_syscalls: bool,
+    stopped_move_profile: Option<StoppedMoveGuestProfile>,
     mounts: Vec<Mount>,
     network: Option<NetworkPolicy>,
     listen_ports: Option<ListenPorts>,
@@ -3257,6 +3394,25 @@ struct SmpBuildSpec<'a> {
     host_functions: HostFunctionTable,
     guest_log_level: Option<tracing::level_filters::LevelFilter>,
     console: Console,
+}
+
+#[cfg_attr(
+    not(all(
+        feature = "smp",
+        any(
+            all(target_os = "linux", target_arch = "x86_64"),
+            all(target_os = "windows", target_arch = "x86_64"),
+            all(target_os = "macos", target_arch = "aarch64")
+        )
+    )),
+    allow(dead_code)
+)]
+enum SmpBuildMode {
+    FreshBoot,
+    RestorePaused {
+        paused: hyperlight_host::PausedMachine,
+        kvm_only: bool,
+    },
 }
 
 #[cfg(all(
@@ -3267,16 +3423,51 @@ struct SmpBuildSpec<'a> {
         all(target_os = "macos", target_arch = "aarch64")
     )
 ))]
-fn build_kvm_smp(
+fn into_host_sealed_initrd(sealed: SealedSmpInitrd) -> hyperlight_host::SealedSmpInitrd {
+    #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
+    match sealed {
+        SealedSmpInitrd::Mshv(s) => hyperlight_host::SealedSmpInitrd::from(s),
+        SealedSmpInitrd::Kvm(s) => hyperlight_host::SealedSmpInitrd::from(s),
+    }
+    #[cfg(not(all(feature = "mshv", target_os = "linux", target_arch = "x86_64")))]
+    hyperlight_host::SealedSmpInitrd::from(sealed)
+}
+
+#[cfg(all(
+    feature = "smp",
+    any(
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "macos", target_arch = "aarch64")
+    )
+))]
+fn build_or_restore_kvm_smp(
     spec: SmpBuildSpec<'_>,
+    mode: SmpBuildMode,
     prepare: impl FnOnce(&GuestConfig),
 ) -> Result<(Sandbox, GuestConfig)> {
+    match &mode {
+        SmpBuildMode::RestorePaused { kvm_only: true, .. } if !kvm_stopped_move_supported() => {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            }
+            .into());
+        }
+        SmpBuildMode::RestorePaused {
+            kvm_only: false, ..
+        } => {
+            let _ = expected_paused_backend_kind()?;
+        }
+        _ => {}
+    }
     let scratch_size = mb_to_bytes(spec.scratch_mb);
-    info!(
-        scratch_mb = spec.scratch_mb,
-        vcpus = spec.vcpus,
-        "guest memory"
-    );
+    if matches!(mode, SmpBuildMode::FreshBoot) {
+        info!(
+            scratch_mb = spec.scratch_mb,
+            vcpus = spec.vcpus,
+            "guest memory"
+        );
+    }
     let sealed = match (spec.sealed_initrd, spec.initrd.as_deref()) {
         (Some(_), Some(_)) => {
             return Err(vcpus_error(
@@ -3332,55 +3523,124 @@ fn build_kvm_smp(
     if let Some(level) = spec.guest_log_level {
         builder = builder.guest_log_level(level);
     }
-    let builder = builder.host_functions(functions).num_vcpus(spec.vcpus)?;
+    let builder = builder
+        .host_functions(functions)
+        .stopped_move_profile(
+            spec.stopped_move_profile
+                .unwrap_or_else(default_stopped_move_profile),
+        )
+        .external_resources_quiesced_guard(config.quiescence_guard())
+        .num_vcpus(spec.vcpus)?;
     let initrd_arg = sealed.map(|s| (initrd_base, s));
-    let sandbox = {
+    let sandbox = match mode {
         #[cfg(all(not(feature = "mshv"), target_os = "linux", target_arch = "x86_64"))]
-        let built =
-            builder.build_kvm_smp_with_sealed_initrd(spec.timeout, initrd_arg, spec.cpl0_syscalls);
+        SmpBuildMode::RestorePaused {
+            paused,
+            kvm_only: true,
+        } => builder.restore_paused_kvm_smp_with_sealed_initrd(
+            paused,
+            spec.timeout,
+            initrd_arg,
+            spec.cpl0_syscalls,
+        )?,
         #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
-        let built = match initrd_arg {
-            Some((base, SealedSmpInitrd::Mshv(s))) => builder.build_mshv_smp_with_sealed_initrd(
-                spec.timeout,
-                Some((base, s)),
-                spec.cpl0_syscalls,
-            ),
-            Some((base, SealedSmpInitrd::Kvm(s))) => builder.build_kvm_smp_with_sealed_initrd(
-                spec.timeout,
-                Some((base, s)),
-                spec.cpl0_syscalls,
-            ),
-            None if linux_mshv_active() => {
-                builder.build_mshv_smp_with_sealed_initrd(spec.timeout, None, spec.cpl0_syscalls)
-            }
-            None => {
-                builder.build_kvm_smp_with_sealed_initrd(spec.timeout, None, spec.cpl0_syscalls)
-            }
-        };
-        #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-        let built =
-            builder.build_whp_smp_with_sealed_initrd(spec.timeout, initrd_arg, spec.cpl0_syscalls);
-        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-        let built = {
-            let _ = spec.cpl0_syscalls;
-            builder.build_hvf_smp_with_sealed_initrd(spec.timeout, initrd_arg)
-        };
-        match built {
-            Ok(sandbox) => {
-                debug!(cmdline = %config.cmdline, "SMP sandbox created");
-                sandbox
-            }
-            Err(e) => {
-                config.console.finish();
-                let output = config.take_output();
-                if !output.text.is_empty() || output.truncated() {
-                    tracing::error!(
-                        output = %output.text,
-                        omitted = output.omitted,
-                        "guest console output before the boot failure"
-                    );
+        SmpBuildMode::RestorePaused {
+            paused,
+            kvm_only: true,
+        } => {
+            let kvm_initrd = match initrd_arg {
+                Some((_, SealedSmpInitrd::Mshv(_))) => {
+                    return Err(HyperlightError::NotSupported {
+                        reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+                    }
+                    .into());
                 }
-                return Err(e.into());
+                Some((base, SealedSmpInitrd::Kvm(s))) => Some((base, s)),
+                None => None,
+            };
+            builder.restore_paused_kvm_smp_with_sealed_initrd(
+                paused,
+                spec.timeout,
+                kvm_initrd,
+                spec.cpl0_syscalls,
+            )?
+        }
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        SmpBuildMode::RestorePaused { kvm_only: true, .. } => unreachable!("checked above"),
+        SmpBuildMode::RestorePaused {
+            paused,
+            kvm_only: false,
+        } => {
+            let host_initrd = initrd_arg.map(|(base, s)| (base, into_host_sealed_initrd(s)));
+            let host_cpl0 = if cfg!(target_arch = "aarch64") {
+                false
+            } else {
+                spec.cpl0_syscalls
+            };
+            builder.restore_paused_smp_with_sealed_initrd(
+                paused,
+                spec.timeout,
+                host_initrd,
+                host_cpl0,
+            )?
+        }
+        SmpBuildMode::FreshBoot => {
+            #[cfg(all(not(feature = "mshv"), target_os = "linux", target_arch = "x86_64"))]
+            let built = builder.build_kvm_smp_with_sealed_initrd(
+                spec.timeout,
+                initrd_arg,
+                spec.cpl0_syscalls,
+            );
+            #[cfg(all(feature = "mshv", target_os = "linux", target_arch = "x86_64"))]
+            let built = match initrd_arg {
+                Some((base, SealedSmpInitrd::Mshv(s))) => builder
+                    .build_mshv_smp_with_sealed_initrd(
+                        spec.timeout,
+                        Some((base, s)),
+                        spec.cpl0_syscalls,
+                    ),
+                Some((base, SealedSmpInitrd::Kvm(s))) => builder.build_kvm_smp_with_sealed_initrd(
+                    spec.timeout,
+                    Some((base, s)),
+                    spec.cpl0_syscalls,
+                ),
+                None if linux_mshv_active() => builder.build_mshv_smp_with_sealed_initrd(
+                    spec.timeout,
+                    None,
+                    spec.cpl0_syscalls,
+                ),
+                None => {
+                    builder.build_kvm_smp_with_sealed_initrd(spec.timeout, None, spec.cpl0_syscalls)
+                }
+            };
+            #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+            let built = builder.build_whp_smp_with_sealed_initrd(
+                spec.timeout,
+                initrd_arg,
+                spec.cpl0_syscalls,
+            );
+            #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+            let built = {
+                let _ = spec.cpl0_syscalls;
+                builder.build_hvf_smp_with_sealed_initrd(spec.timeout, initrd_arg)
+            };
+            match built {
+                Ok(sandbox) => {
+                    debug!(cmdline = %config.cmdline, "SMP sandbox created");
+                    sandbox
+                }
+                Err(e) => {
+                    config.console.finish();
+                    let output = config.take_output();
+                    if !output.text.is_empty() || output.truncated() {
+                        tracing::error!(
+                            output = %output.text,
+                            omitted = output.omitted,
+                            "guest console output before the boot failure"
+                        );
+                    }
+                    return Err(e.into());
+                }
             }
         }
     };
@@ -3395,11 +3655,21 @@ fn build_kvm_smp(
         all(target_os = "macos", target_arch = "aarch64")
     )
 )))]
-fn build_kvm_smp(
+fn build_or_restore_kvm_smp(
     spec: SmpBuildSpec<'_>,
+    mode: SmpBuildMode,
     _prepare: impl FnOnce(&GuestConfig),
 ) -> Result<(Sandbox, GuestConfig)> {
-    Err(vcpus_error(spec.vcpus, "this build has no SMP backend"))
+    match mode {
+        SmpBuildMode::FreshBoot => Err(vcpus_error(spec.vcpus, "this build has no SMP backend")),
+        SmpBuildMode::RestorePaused { kvm_only: true, .. } => Err(HyperlightError::NotSupported {
+            reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+        }
+        .into()),
+        SmpBuildMode::RestorePaused {
+            kvm_only: false, ..
+        } => expected_paused_backend_kind().map(|_| unreachable!("non-SMP build")),
+    }
 }
 
 /// Assemble the uninitialized sandbox and its [`GuestConfig`] from the
@@ -3531,6 +3801,7 @@ pub struct SandboxBuilder {
     vcpus: u32,
     smp_timeout: Duration,
     cpl0_syscalls: bool,
+    stopped_move_profile: Option<StoppedMoveGuestProfile>,
     embedded_cpl0: bool,
 }
 
@@ -3567,6 +3838,7 @@ impl SandboxBuilder {
             vcpus: 1,
             smp_timeout: DEFAULT_SMP_TIMEOUT,
             cpl0_syscalls: false,
+            stopped_move_profile: None,
             embedded_cpl0: false,
         }
     }
@@ -3721,6 +3993,14 @@ impl SandboxBuilder {
     /// [`DEFAULT_SMP_TIMEOUT`]).  One vCPU ignores it.
     pub fn smp_timeout(mut self, timeout: Duration) -> Self {
         self.smp_timeout = timeout;
+        self
+    }
+
+    /// Approve a verified guest ELF SHA-256 profile for 1-to-1 stopped-machine
+    /// live moves (defaults to [`SMP_CPL0_STOPPED_MOVE_PROFILE`]; 1-to-N
+    /// snapshot refusal stays unchanged).
+    pub fn stopped_move_profile(mut self, profile: StoppedMoveGuestProfile) -> Self {
+        self.stopped_move_profile = Some(profile);
         self
     }
 
@@ -4042,6 +4322,7 @@ impl SandboxBuilder {
             vcpus,
             smp_timeout,
             cpl0_syscalls,
+            stopped_move_profile,
             embedded_cpl0,
         } = self;
         validate_sealed_smp_initrd(
@@ -4116,7 +4397,7 @@ impl SandboxBuilder {
                 let (scratch, entry) =
                     resolve_scratch_and_entry(initrd.as_deref(), scratch_mb, entry, true);
                 if vcpus > 1 {
-                    build_kvm_smp(
+                    build_or_restore_kvm_smp(
                         SmpBuildSpec {
                             kernel: &kernel,
                             embedded_cpl0,
@@ -4128,6 +4409,7 @@ impl SandboxBuilder {
                             vcpus,
                             timeout: smp_timeout,
                             cpl0_syscalls,
+                            stopped_move_profile,
                             mounts,
                             network,
                             listen_ports,
@@ -4136,6 +4418,7 @@ impl SandboxBuilder {
                             guest_log_level,
                             console: Console::new(output_limit, echo_output, console_terminal),
                         },
+                        SmpBuildMode::FreshBoot,
                         |cfg| {
                             cfg.set_env_vars(&env_refs);
                             if let Some(rc) = &resolv_conf {
@@ -4244,6 +4527,191 @@ impl SandboxBuilder {
         } else {
             app.mark_clean()?;
         }
+        app.check_async_support()?;
+        Ok(app)
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`] into a fresh SMP [`AppSandbox`]
+    /// (`HvfAarch64`, `KvmX86_64`, or `MshvX86_64`) without advancing
+    /// `snapshot_generation` or running guest `hl_resume()`.  Wires the
+    /// external-resource quiescence guard on the destination sandbox and
+    /// rejects cross-backend payloads before allocating destination VM state.
+    pub fn restore_paused_smp(self, paused: PausedMachine) -> Result<AppSandbox> {
+        self.restore_paused_smp_inner(paused, false)
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`] into a fresh x86-64 KVM SMP
+    /// [`AppSandbox`] without advancing `snapshot_generation` or running guest
+    /// `hl_resume()`.  Wires the external-resource quiescence guard on the
+    /// destination sandbox.
+    pub fn restore_paused_kvm_smp(self, paused: PausedMachine) -> Result<AppSandbox> {
+        self.restore_paused_smp_inner(paused, true)
+    }
+
+    fn restore_paused_smp_inner(self, paused: PausedMachine, kvm_only: bool) -> Result<AppSandbox> {
+        let Self {
+            kernel,
+            initrd,
+            sealed_initrd,
+            entry,
+            scratch_mb,
+            snapshot,
+            mounts,
+            network,
+            listen_ports,
+            listen_redirect,
+            env_vars,
+            resolv_conf,
+            host_functions,
+            profile,
+            output_limit,
+            echo_output,
+            console_terminal,
+            guest_log_level,
+            on_interrupt_handle,
+            vcpus,
+            smp_timeout,
+            cpl0_syscalls,
+            stopped_move_profile,
+            embedded_cpl0,
+        } = self;
+
+        validate_sealed_smp_initrd(
+            vcpus,
+            snapshot.is_some(),
+            initrd.is_some(),
+            sealed_initrd_orig_len(&sealed_initrd),
+            SMP_INITRD_MAX,
+        )?;
+        if snapshot.is_some() {
+            return Err(Error::SnapshotSettings);
+        }
+        if embedded_cpl0 && (kernel.is_some() || !cpl0_syscalls) {
+            return Err(vcpus_error(
+                vcpus,
+                "the embedded SMP guest takes no other kernel and needs the CPL0 syscall ABI",
+            ));
+        }
+        if kvm_only {
+            if !kvm_stopped_move_supported() {
+                return Err(HyperlightError::NotSupported {
+                    reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+                }
+                .into());
+            }
+            validate_paused_backend_kind(
+                &paused,
+                PausedBackendKind::KvmX86_64,
+                "paused machine backend does not match destination KVM hypervisor",
+            )?;
+        } else {
+            let expected = expected_paused_backend_kind()?;
+            validate_paused_backend_kind(
+                &paused,
+                expected,
+                "paused machine backend does not match destination hypervisor",
+            )?;
+        }
+        validate_vcpus(
+            vcpus,
+            false,
+            guest_log_level.is_some(),
+            scratch_mb,
+            cpl0_syscalls.then(|| kernel.is_some() || embedded_cpl0),
+        )?;
+        if vcpus < 2 || vcpus != paused.vcpus {
+            return Err(vcpus_error(
+                vcpus,
+                format!(
+                    "paused machine carries {} vCPUs; builder requested {vcpus}",
+                    paused.vcpus
+                ),
+            ));
+        }
+        if cpl0_syscalls != paused.cpl0_syscalls {
+            return Err(vcpus_error(
+                vcpus,
+                "paused machine CPL0 syscall mode differs from builder",
+            ));
+        }
+        let host_functions = validate_host_functions(host_functions)?;
+        let env_refs: Vec<(&str, &str)> = env_vars
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        if let (Some(rc), Some(policy)) = (&resolv_conf, &network) {
+            policy.exempt_resolvers(net_policy::resolv_conf_nameservers(rc));
+        }
+        let expected_initrd_len = initrd
+            .as_deref()
+            .map(|path| smp_initrd_len(path, vcpus, SMP_INITRD_MAX))
+            .transpose()?;
+        let (scratch, entry) =
+            resolve_scratch_and_entry(initrd.as_deref(), scratch_mb, entry, false);
+        let PausedMachine {
+            inner,
+            state,
+            vcpus: _,
+            cpl0_syscalls: _,
+        } = paused;
+        let (sandbox, cfg) = build_or_restore_kvm_smp(
+            SmpBuildSpec {
+                kernel: &kernel,
+                embedded_cpl0,
+                initrd: &initrd,
+                expected_initrd_len,
+                sealed_initrd,
+                entry: &entry,
+                scratch_mb: scratch,
+                vcpus,
+                timeout: smp_timeout,
+                cpl0_syscalls,
+                stopped_move_profile,
+                mounts,
+                network,
+                listen_ports,
+                listen_redirect,
+                host_functions,
+                guest_log_level,
+                console: Console::new(output_limit, echo_output, console_terminal),
+            },
+            SmpBuildMode::RestorePaused {
+                paused: inner,
+                kvm_only,
+            },
+            |cfg| {
+                cfg.set_env_vars(&env_refs);
+                if let Some(rc) = &resolv_conf {
+                    cfg.set_resolv_conf(rc);
+                }
+                if let Some(on) = profile {
+                    cfg.profile.set_enabled(on);
+                }
+            },
+        )?;
+        if let Some(f) = on_interrupt_handle {
+            let f = f.into_inner().unwrap_or_else(|e| e.into_inner());
+            f(sandbox.interrupt_handle());
+        }
+        let pending = apply_restored_paused_state(&cfg, state);
+        sandbox.bind_net_user_scratch(&cfg.net);
+        #[cfg(not(loom))]
+        let smp_reactor = build_smp_reactor(vcpus, &cfg)?;
+        let async_calls = cfg.async_calls.clone();
+        let mut app = AppSandbox {
+            #[cfg(not(loom))]
+            smp_reactor,
+            sandbox,
+            async_calls,
+            config: cfg,
+            exited: None,
+            pending,
+            clean_scratch_bytes: 0,
+            async_poisoned: false,
+            vcpus,
+            cpl0_syscalls,
+        };
+        app.mark_clean()?;
         app.check_async_support()?;
         Ok(app)
     }
@@ -4374,6 +4842,30 @@ impl From<String> for Exec {
     }
 }
 
+// ── PausedMachine & AppSandbox ──────────────────────────────────────────
+
+#[derive(Debug, Default)]
+struct PausedGuestState {
+    guest: Guest,
+    pending: Option<Yield>,
+    result: Option<Vec<u8>>,
+    async_negotiated: bool,
+}
+
+fn capture_paused_guest_state(
+    config: &GuestConfig,
+    pending: &mut Option<Yield>,
+    guest: Guest,
+    async_negotiated: bool,
+) -> PausedGuestState {
+    PausedGuestState {
+        guest,
+        pending: pending.take(),
+        result: config.result.lock().unwrap().take(),
+        async_negotiated,
+    }
+}
+
 #[cfg(not(loom))]
 struct HyperlightUserScratch(hyperlight_host::UserScratchHandle);
 
@@ -4476,6 +4968,120 @@ impl async_calls::PvIrqWaker for hyperlight_host::SmpWakeHandle {
     }
 }
 
+fn apply_restored_paused_state(config: &GuestConfig, state: PausedGuestState) -> Option<Yield> {
+    config.async_inbox.lock().unwrap().negotiated = state.async_negotiated;
+    *config.guest.lock().unwrap() = state.guest;
+    *config.result.lock().unwrap() = state.result;
+    state.pending
+}
+
+fn prepare_paused_resume(
+    async_calls: &async_calls::PendingCalls,
+    config: &GuestConfig,
+    dead_timeline: bool,
+) {
+    if dead_timeline {
+        use crate::async_calls::SharedInboxExt;
+        async_calls.clear();
+        config.async_inbox.clear_inbox();
+        config.hostfs.reset();
+        config.net.reset();
+    }
+}
+
+fn apply_resumed_paused_state(
+    async_calls: &async_calls::PendingCalls,
+    config: &GuestConfig,
+    exited: &mut Option<Yield>,
+    pending: &mut Option<Yield>,
+    async_poisoned: &mut bool,
+    state: PausedGuestState,
+) {
+    async_calls.clear();
+    config.async_inbox.lock().unwrap().negotiated = state.async_negotiated;
+    config.events.lock().unwrap().clear();
+    *config.result.lock().unwrap() = state.result;
+    config.console.forget();
+    *config.guest.lock().unwrap() = state.guest;
+    config
+        .halt_failed
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    config
+        .env_version
+        .store(next_env_version(), std::sync::atomic::Ordering::Relaxed);
+    *exited = None;
+    *pending = state.pending;
+    *async_poisoned = false;
+}
+
+/// Linear, single-use 1-to-1 stopped-machine token (`PausedMachine` format
+/// version 3).
+///
+/// Transfers one stopped SMP machine (`KvmX86_64`, `MshvX86_64`, or
+/// `HvfAarch64`) and its host driver state to one fresh VM on the matching
+/// hypervisor backend without advancing `snapshot_generation` or running guest
+/// `hl_resume()`.  Intentionally omits [`Clone`] and [`Copy`].
+#[must_use = "dropping a PausedMachine discards the stopped VM incarnation"]
+#[derive(Debug)]
+pub struct PausedMachine {
+    inner: hyperlight_host::PausedMachine,
+    state: PausedGuestState,
+    vcpus: u32,
+    cpl0_syscalls: bool,
+}
+
+impl PausedMachine {
+    /// Versioned media type (`application/vnd.hyperlight.paused-machine.config.v1+json`).
+    pub const fn media_type(&self) -> &'static str {
+        self.inner.media_type()
+    }
+
+    /// Hypervisor/architecture backend carried in this stopped-machine cut.
+    pub fn backend_kind(&self) -> Option<PausedBackendKind> {
+        self.inner.backend_kind()
+    }
+
+    /// Return serialized `(config_json_bytes, rw_blob_bytes, scratch_blob_bytes)`
+    /// sizes for this stopped-machine payload.
+    pub fn serialized_byte_sizes(&self) -> Result<(usize, usize, usize)> {
+        Ok(self.inner.serialized_byte_sizes()?)
+    }
+
+    /// Number of vCPUs carried in this stopped-machine cut.
+    pub fn num_vcpus(&self) -> u32 {
+        self.inner.num_vcpus()
+    }
+
+    /// Per-vCPU frozen host continuations carried in this stopped-machine cut.
+    pub fn continuations(&self) -> &[FrozenContinuation] {
+        self.inner.continuations()
+    }
+
+    /// Preserved `epoch.wakes` bitmask carried independently of LAPIC `IRR`.
+    pub fn pending_wakes_mask(&self) -> u8 {
+        self.inner.pending_wakes_mask()
+    }
+
+    /// Wrap a low-level [`hyperlight_host::PausedMachine`] for a self-contained native guest.
+    pub fn from_host_paused_machine(
+        inner: hyperlight_host::PausedMachine,
+        cpl0_syscalls: bool,
+    ) -> Self {
+        let vcpus = inner.num_vcpus();
+        Self {
+            inner,
+            state: PausedGuestState::default(),
+            vcpus,
+            cpl0_syscalls,
+        }
+    }
+
+    /// Extract the underlying [`hyperlight_host::PausedMachine`].
+    pub fn into_host_paused_machine(self) -> hyperlight_host::PausedMachine {
+        self.inner
+    }
+}
+
 /// A booted guest: the Hyperlight sandbox and the host-side state its host
 /// functions share, as one handle.  Returned by [`SandboxBuilder::boot`].
 ///
@@ -4528,7 +5134,6 @@ pub struct AppSandbox {
     async_calls: Arc<async_calls::PendingCalls>,
     async_poisoned: bool,
     vcpus: u32,
-    #[allow(dead_code)]
     cpl0_syscalls: bool,
 }
 
@@ -5372,6 +5977,232 @@ impl AppSandbox {
     /// guest port too.
     pub fn listen_addr(&self, port: u16) -> Option<SocketAddr> {
         self.config.net.listen_addr(port)
+    }
+
+    /// True iff zero `HostFs` handles/in-flight ops, zero `SocketTable`
+    /// descriptors/waiters, and zero pending asynchronous host calls exist.
+    pub fn is_external_resources_quiesced(&self) -> bool {
+        self.config.is_quiesced()
+    }
+
+    /// Update the guest ELF SHA-256 profile approved for 1-to-1 stopped-machine
+    /// live moves (1-to-N snapshot refusal stays unchanged).
+    pub fn approve_stopped_move_profile(
+        &mut self,
+        profile: Option<StoppedMoveGuestProfile>,
+    ) -> Result<()> {
+        Ok(self.sandbox.approve_stopped_move_profile(profile)?)
+    }
+
+    /// Capture a linear, single-use 1-to-1 [`PausedMachine`] (`HvfAarch64`,
+    /// `KvmX86_64`, or `MshvX86_64`) and revoke this source VM instance without
+    /// advancing `snapshot_generation`.  Refuses deterministically before
+    /// mutating the source VM when any `HostFs` handle/op, `SocketTable`
+    /// socket/waiter, or pending async host call is active.
+    pub fn pause_smp(&mut self) -> Result<PausedMachine> {
+        let _ = expected_paused_backend_kind()?;
+        self.check_ready()?;
+        self.ensure_running()?;
+        let guest = *self.config.guest.lock().unwrap();
+        let async_negotiated = self.config.async_inbox.lock().unwrap().negotiated;
+        let inner = self.sandbox.pause_smp()?;
+        let state =
+            capture_paused_guest_state(&self.config, &mut self.pending, guest, async_negotiated);
+        self.async_calls.clear();
+        Ok(PausedMachine {
+            inner,
+            state,
+            vcpus: self.vcpus,
+            cpl0_syscalls: self.cpl0_syscalls,
+        })
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`] into this SMP sandbox
+    /// (`HvfAarch64`, `KvmX86_64`, or `MshvX86_64`), preserving its persistent
+    /// [`InterruptHandle`](hyperlight_host::hypervisor::InterruptHandle) and
+    /// `snapshot_generation`.  Rejects cross-backend mismatches before mutating
+    /// destination state, and recovers a cancelled SMP sandbox by clearing
+    /// dead-timeline `async_calls`, `async_inbox`, `HostFs`, and `SocketTable`
+    /// state before running the destination quiescence check.
+    pub fn resume_paused_smp(&mut self, paused: PausedMachine) -> Result<()> {
+        let expected = expected_paused_backend_kind()?;
+        if self.vcpus < 2 {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires an SMP sandbox",
+            }
+            .into());
+        }
+        validate_paused_backend_kind(
+            &paused,
+            expected,
+            "paused machine backend does not match destination hypervisor",
+        )?;
+        if self.vcpus != paused.vcpus {
+            return Err(vcpus_error(
+                self.vcpus,
+                format!(
+                    "paused machine carries {} vCPUs; this sandbox has {}",
+                    paused.vcpus, self.vcpus
+                ),
+            ));
+        }
+        if self.cpl0_syscalls != paused.cpl0_syscalls {
+            return Err(vcpus_error(
+                self.vcpus,
+                "paused machine CPL0 syscall mode differs from this sandbox",
+            ));
+        }
+        let dead_timeline = self.sandbox.status().is_unrecoverable()
+            || self.sandbox.status().is_poisoned()
+            || self.async_poisoned
+            || self
+                .config
+                .halt_failed
+                .load(std::sync::atomic::Ordering::Relaxed);
+        prepare_paused_resume(&self.async_calls, &self.config, dead_timeline);
+        let PausedMachine {
+            inner,
+            state,
+            vcpus: _,
+            cpl0_syscalls: _,
+        } = paused;
+        self.sandbox.resume_paused_smp(inner)?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
+        apply_resumed_paused_state(
+            &self.async_calls,
+            &self.config,
+            &mut self.exited,
+            &mut self.pending,
+            &mut self.async_poisoned,
+            state,
+        );
+        self.mark_clean()?;
+        self.check_async_support()?;
+        Ok(())
+    }
+
+    /// Atomically move this stopped SMP sandbox (`HvfAarch64`, `KvmX86_64`, or
+    /// `MshvX86_64`) to an independent VM under its persistent
+    /// [`InterruptHandle`](hyperlight_host::hypervisor::InterruptHandle)
+    /// without advancing `snapshot_generation`.  Refuses deterministically when
+    /// any `HostFs` handle/op, `SocketTable` socket/waiter, or pending async
+    /// host call is active.
+    pub fn move_smp(&mut self) -> Result<()> {
+        let _ = expected_paused_backend_kind()?;
+        self.check_ready()?;
+        self.ensure_running()?;
+        self.sandbox.move_smp()?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
+        Ok(())
+    }
+
+    /// Capture a linear, single-use 1-to-1 [`PausedMachine`] and revoke this
+    /// source VM instance without advancing `snapshot_generation`.  Linux
+    /// x86-64 KVM SMP only; refuses deterministically when any `HostFs`
+    /// handle/op, `SocketTable` socket/waiter, or pending async host call is
+    /// active.
+    pub fn pause_kvm_smp(&mut self) -> Result<PausedMachine> {
+        if !kvm_stopped_move_supported() {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            }
+            .into());
+        }
+        self.check_ready()?;
+        self.ensure_running()?;
+        let guest = *self.config.guest.lock().unwrap();
+        let async_negotiated = self.config.async_inbox.lock().unwrap().negotiated;
+        let inner = self.sandbox.pause_kvm_smp()?;
+        let state =
+            capture_paused_guest_state(&self.config, &mut self.pending, guest, async_negotiated);
+        self.async_calls.clear();
+        Ok(PausedMachine {
+            inner,
+            state,
+            vcpus: self.vcpus,
+            cpl0_syscalls: self.cpl0_syscalls,
+        })
+    }
+
+    /// Consume a linear 1-to-1 [`PausedMachine`] into this sandbox, preserving
+    /// its persistent [`InterruptHandle`](hyperlight_host::hypervisor::InterruptHandle)
+    /// and `snapshot_generation`.  Linux x86-64 KVM SMP only; recovers a
+    /// cancelled SMP sandbox by clearing dead-timeline `async_calls`,
+    /// `async_inbox`, `HostFs`, and `SocketTable` state before running the
+    /// destination quiescence check.
+    pub fn resume_paused_kvm_smp(&mut self, paused: PausedMachine) -> Result<()> {
+        if !kvm_stopped_move_supported() {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            }
+            .into());
+        }
+        validate_paused_backend_kind(
+            &paused,
+            PausedBackendKind::KvmX86_64,
+            "paused machine backend does not match destination KVM hypervisor",
+        )?;
+        if self.vcpus != paused.vcpus {
+            return Err(vcpus_error(
+                self.vcpus,
+                format!(
+                    "paused machine carries {} vCPUs; this sandbox has {}",
+                    paused.vcpus, self.vcpus
+                ),
+            ));
+        }
+        if self.cpl0_syscalls != paused.cpl0_syscalls {
+            return Err(vcpus_error(
+                self.vcpus,
+                "paused machine CPL0 syscall mode differs from this sandbox",
+            ));
+        }
+        let dead_timeline = self.sandbox.status().is_unrecoverable()
+            || self.sandbox.status().is_poisoned()
+            || self.async_poisoned
+            || self
+                .config
+                .halt_failed
+                .load(std::sync::atomic::Ordering::Relaxed);
+        prepare_paused_resume(&self.async_calls, &self.config, dead_timeline);
+        let PausedMachine {
+            inner,
+            state,
+            vcpus: _,
+            cpl0_syscalls: _,
+        } = paused;
+        self.sandbox.resume_paused_kvm_smp(inner)?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
+        apply_resumed_paused_state(
+            &self.async_calls,
+            &self.config,
+            &mut self.exited,
+            &mut self.pending,
+            &mut self.async_poisoned,
+            state,
+        );
+        self.mark_clean()?;
+        self.check_async_support()?;
+        Ok(())
+    }
+
+    /// Atomically move this stopped x86-64 KVM SMP sandbox to an independent
+    /// KVM VM under its persistent [`InterruptHandle`](hyperlight_host::hypervisor::InterruptHandle)
+    /// without advancing `snapshot_generation`.  Linux x86-64 KVM SMP only;
+    /// refuses deterministically when any `HostFs` handle/op, `SocketTable`
+    /// socket/waiter, or pending async host call is active.
+    pub fn move_kvm_smp(&mut self) -> Result<()> {
+        if !kvm_stopped_move_supported() {
+            return Err(HyperlightError::NotSupported {
+                reason: "stopped-machine live move requires x86-64 KVM split-irqchip SMP",
+            }
+            .into());
+        }
+        self.check_ready()?;
+        self.ensure_running()?;
+        self.sandbox.move_kvm_smp()?;
+        self.sandbox.bind_net_user_scratch(&self.config.net);
+        Ok(())
     }
 
     /// Return cumulative host call, per-port VM exit, MSI, and dormant-AP
@@ -6746,7 +7577,6 @@ mod tests {
         }
     }
 
-    #[allow(dead_code)]
     type CapturedHostFn = Box<
         dyn Fn(
                 hyperlight_host::func::Values,
@@ -6756,7 +7586,6 @@ mod tests {
     >;
 
     #[derive(Default)]
-    #[allow(dead_code)]
     struct CallMap(std::collections::HashMap<String, CapturedHostFn>);
 
     impl hyperlight_host::func::Registerable for CallMap {
@@ -6779,5 +7608,328 @@ mod tests {
             );
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn quiescence_guard_tracks_hostfs_and_socket_table_handles() {
+        use hyperlight_common::flatbuffer_wrappers::function_types::{Value, smallvec};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("note.txt"), b"quiesce").unwrap();
+        std::fs::create_dir(dir.path().join("nested")).unwrap();
+
+        let config = GuestConfig::new(
+            "unikraft-hyperlight".into(),
+            Some(64 * MIB),
+            0,
+            0,
+            vec![Mount::rw(dir.path(), "/mnt/work")],
+            Some(NetworkPolicy::AllowAll),
+            None,
+            None,
+        );
+        let mut calls = CallMap::default();
+        config.register(&mut calls).unwrap();
+        let guard = config.quiescence_guard();
+
+        assert!(guard());
+        assert!(config.is_quiesced());
+
+        let file_fd = config
+            .hostfs
+            .open_file(0, "note.txt", false, false, false)
+            .unwrap();
+        assert!(!guard());
+        config.hostfs.close(file_fd).unwrap();
+        assert!(guard());
+
+        let dir_fd = config.hostfs.open_dir(0, "nested").unwrap();
+        assert!(!guard());
+        config.hostfs.close(dir_fd).unwrap();
+        assert!(guard());
+
+        let Value::Int(sock_fd) = calls.0["net_socket"](smallvec![
+            Value::Int(2), // AF_INET
+            Value::Int(2), // SOCK_DGRAM
+            Value::Int(0),
+        ])
+        .unwrap() else {
+            panic!("net_socket must return Int");
+        };
+        assert!(sock_fd >= 3);
+        assert!(!guard());
+        assert_eq!(
+            calls.0["net_close"](smallvec![Value::Int(sock_fd)]).unwrap(),
+            Value::Int(0)
+        );
+        assert!(guard());
+
+        let file_fd = config
+            .hostfs
+            .open_file(0, "note.txt", true, false, false)
+            .unwrap();
+        let Value::Int(sock_fd) = calls.0["net_socket"](smallvec![
+            Value::Int(2),
+            Value::Int(1), // SOCK_STREAM
+            Value::Int(0),
+        ])
+        .unwrap() else {
+            panic!("net_socket must return Int");
+        };
+        assert!(!guard());
+        config.hostfs.close(file_fd).unwrap();
+        assert!(!guard(), "open socket still blocks quiescence");
+        assert_eq!(
+            calls.0["net_close"](smallvec![Value::Int(sock_fd)]).unwrap(),
+            Value::Int(0)
+        );
+        assert!(guard());
+
+        calls.0["AsyncHostCallInit"](smallvec![Value::ULong(async_calls::VERSION)]).unwrap();
+        let id = config
+            .async_inbox
+            .lock()
+            .unwrap()
+            .submit_reply(std::future::pending())
+            .unwrap();
+        assert!(!guard());
+        {
+            use crate::async_calls::SharedInboxExt;
+            config.async_inbox.cancel_id(id);
+        }
+        assert!(guard());
+    }
+
+    #[test]
+    fn stopped_move_profile_matches_pinned_smp_cpl0_elfloader() {
+        assert_eq!(PAUSED_MACHINE_FORMAT_VERSION, 3);
+        assert_eq!(
+            SMP_CPL0_ELF_SHA256,
+            "76e041cbc03e133ef041182e4d1c57036bb976d737b1025b2395c60a4a873ddf"
+        );
+        assert_eq!(SMP_CPL0_ELF_SIZE, 1_126_360);
+        assert_eq!(
+            SMP_ARM64_ELF_SHA256,
+            "093302d567cf1d2ed9521e7a29e6935516cb9b50a85f773a0134938934c7421d"
+        );
+        assert_eq!(SMP_ARM64_ELF_SIZE, 1_286_368);
+        let cpl0_hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
+            .elf_sha256()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(cpl0_hex, SMP_CPL0_ELF_SHA256);
+        let arm64_hex: String = SMP_ARM64_STOPPED_MOVE_PROFILE
+            .elf_sha256()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(arm64_hex, SMP_ARM64_ELF_SHA256);
+        let default_hex: String = default_stopped_move_profile()
+            .elf_sha256()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if cfg!(target_arch = "aarch64") {
+            assert_eq!(default_hex, SMP_ARM64_ELF_SHA256);
+        } else {
+            assert_eq!(default_hex, SMP_CPL0_ELF_SHA256);
+        }
+
+        let before = KvmSmpExitStats {
+            host_calls: 2,
+            vm_exits: 10,
+            dormant_ap_epochs: 3,
+            ..KvmSmpExitStats::default()
+        };
+        let after = KvmSmpExitStats {
+            host_calls: 5,
+            vm_exits: 19,
+            dormant_ap_epochs: 7,
+            ..KvmSmpExitStats::default()
+        };
+        let delta = after - before;
+        assert_eq!(delta.host_calls, 3);
+        assert_eq!(delta.vm_exits, 9);
+        assert_eq!(delta.dormant_ap_epochs, 4);
+    }
+
+    #[tokio::test]
+    async fn killed_sandbox_clears_orphaned_async_hostfs_and_net_before_paused_resume() {
+        use futures::{FutureExt, future::poll_fn};
+        use hyperlight_common::flatbuffer_wrappers::function_types::{Value, smallvec};
+
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("orphan.txt"), b"orphan").unwrap();
+        std::fs::create_dir(dir.path().join("orphan_dir")).unwrap();
+
+        let config = GuestConfig::new(
+            "unikraft-hyperlight".into(),
+            Some(64 * MIB),
+            0,
+            0,
+            vec![Mount::rw(dir.path(), "/mnt/work")],
+            Some(NetworkPolicy::AllowAll),
+            None,
+            None,
+        );
+        let mut calls = CallMap::default();
+        config.register(&mut calls).unwrap();
+        calls.0["AsyncHostCallInit"](smallvec![Value::ULong(async_calls::VERSION)]).unwrap();
+        let guard = config.quiescence_guard();
+        let async_calls = async_calls::PendingCalls::new(config.async_inbox.clone());
+
+        let _ = config
+            .async_inbox
+            .lock()
+            .unwrap()
+            .submit_reply(std::future::pending())
+            .unwrap();
+        assert!(!guard());
+        config.finish_entry_error(false);
+        assert!(!guard(), "non-terminal entry refusal must not clear inbox");
+        config.finish_entry_error(true);
+        assert!(
+            guard(),
+            "killed/unrecoverable entry must clear orphaned async_inbox"
+        );
+
+        let _file_fd = config
+            .hostfs
+            .open_file(0, "orphan.txt", false, false, false)
+            .unwrap();
+        let _dir_fd = config.hostfs.open_dir(0, "orphan_dir").unwrap();
+        let Value::Int(sock_fd) =
+            calls.0["net_socket"](smallvec![Value::Int(2), Value::Int(2), Value::Int(0),]).unwrap()
+        else {
+            panic!("net_socket must return Int");
+        };
+        assert_eq!(
+            calls.0["net_bind"](smallvec![
+                Value::Int(sock_fd),
+                Value::Int(2),
+                Value::String("127.0.0.1".into()),
+                Value::Int(0),
+            ])
+            .unwrap(),
+            Value::Int(0)
+        );
+        let mut poll_arg = sock_fd.to_le_bytes().to_vec();
+        poll_arg.extend_from_slice(&[1, 0, 0, 0]);
+        calls.0["net_poll"](smallvec![Value::VecBytes(poll_arg), Value::Int(0)]).unwrap();
+        calls.0["net_wait_async"](smallvec![]).unwrap();
+        config
+            .async_inbox
+            .lock()
+            .unwrap()
+            .submit_reply(std::future::pending())
+            .unwrap();
+        assert!(
+            poll_fn(|cx| async_calls.poll_batch(cx))
+                .now_or_never()
+                .is_none()
+        );
+        assert!(!guard());
+
+        prepare_paused_resume(&async_calls, &config, false);
+        assert!(!guard());
+
+        prepare_paused_resume(&async_calls, &config, true);
+        assert!(guard());
+        assert!(!async_calls.is_pending());
+    }
+
+    #[test]
+    fn paused_guest_state_preserves_call_result_across_resume_and_restore() {
+        let src = GuestConfig::new(
+            String::new(),
+            Some(64 * MIB),
+            0,
+            0,
+            vec![],
+            None,
+            None,
+            None,
+        );
+        src.async_inbox.lock().unwrap().negotiated = true;
+        *src.guest.lock().unwrap() = Guest {
+            has_driver: true,
+            call_in_flight: false,
+            next_wakeup_at: None,
+        };
+        *src.result.lock().unwrap() = Some(br#"{"answer":42}"#.to_vec());
+        let mut src_pending = Some(Yield::CallDone);
+
+        let guest = *src.guest.lock().unwrap();
+        let negotiated = src.async_inbox.lock().unwrap().negotiated;
+        let captured = capture_paused_guest_state(&src, &mut src_pending, guest, negotiated);
+        assert!(src_pending.is_none());
+        assert!(src.result.lock().unwrap().is_none());
+
+        let fresh = GuestConfig::new(
+            String::new(),
+            Some(64 * MIB),
+            0,
+            0,
+            vec![],
+            None,
+            None,
+            None,
+        );
+        let restored_state = PausedGuestState {
+            guest: captured.guest,
+            pending: captured.pending,
+            result: captured.result.clone(),
+            async_negotiated: captured.async_negotiated,
+        };
+        let fresh_pending = apply_restored_paused_state(&fresh, restored_state);
+        assert_eq!(fresh_pending, Some(Yield::CallDone));
+        assert_eq!(
+            fresh.result.lock().unwrap().as_deref(),
+            Some(&br#"{"answer":42}"#[..])
+        );
+        assert!(fresh.has_driver());
+        assert!(fresh.async_inbox.lock().unwrap().negotiated);
+
+        let existing = GuestConfig::new(
+            String::new(),
+            Some(64 * MIB),
+            0,
+            0,
+            vec![],
+            None,
+            None,
+            None,
+        );
+        *existing.result.lock().unwrap() = Some(b"stale-dead-timeline".to_vec());
+        existing
+            .halt_failed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let async_calls = async_calls::PendingCalls::new(existing.async_inbox.clone());
+        let mut exited = Some(Yield::Exited { status: 9 });
+        let mut pending = None;
+        let mut async_poisoned = true;
+        apply_resumed_paused_state(
+            &async_calls,
+            &existing,
+            &mut exited,
+            &mut pending,
+            &mut async_poisoned,
+            captured,
+        );
+        assert_eq!(exited, None);
+        assert_eq!(pending, Some(Yield::CallDone));
+        assert!(!async_poisoned);
+        assert!(
+            !existing
+                .halt_failed
+                .load(std::sync::atomic::Ordering::Relaxed)
+        );
+        assert_eq!(
+            existing.result.lock().unwrap().as_deref(),
+            Some(&br#"{"answer":42}"#[..])
+        );
+        assert!(existing.has_driver());
+        assert!(existing.async_inbox.lock().unwrap().negotiated);
     }
 }

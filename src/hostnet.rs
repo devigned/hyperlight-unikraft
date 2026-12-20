@@ -5417,7 +5417,6 @@ impl Net {
     /// True iff zero guest socket descriptors are open, zero stream rings are
     /// bound, zero socket operations are in flight, and zero asynchronous
     /// readiness waiters are active.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn is_quiesced(&self) -> bool {
         self.bound_ring_count.load(Ordering::Acquire) == 0
             && !self.async_waiting.load(Ordering::Acquire)
