@@ -7732,14 +7732,14 @@ mod tests {
         assert_eq!(PAUSED_MACHINE_FORMAT_VERSION, 3);
         assert_eq!(
             SMP_CPL0_ELF_SHA256,
-            "a949bd75d6e12d20dd05d5eba88d96b1533fdc3cde22c4670aec04756e937d3f"
+            "8ab82ae822d515238367d8fc083a8f465128c5ea7deed29e325cc83eef60b745"
         );
-        assert_eq!(SMP_CPL0_ELF_SIZE, 1_114_072);
+        assert_eq!(SMP_CPL0_ELF_SIZE, 1_126_360);
         assert_eq!(
             SMP_ARM64_ELF_SHA256,
-            "7c37786b7a361282fdb10910b41c5baf5909c58830b63ba4b26810d7a9b89fa8"
+            "052cd1b3ed6b5bd372648e9a0e3f07ee65e9b51f451aefb150db9d4e8ecc4ea8"
         );
-        assert_eq!(SMP_ARM64_ELF_SIZE, 1_273_176);
+        assert_eq!(SMP_ARM64_ELF_SIZE, 1_286_368);
         let cpl0_hex: String = SMP_CPL0_STOPPED_MOVE_PROFILE
             .elf_sha256()
             .iter()

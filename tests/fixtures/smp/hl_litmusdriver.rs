@@ -3651,7 +3651,7 @@ fn handle_exec(
             if epoch <= iters {
                 // Yield with all `workers` OS threads and `LIVE[1..=workers]` VMAs alive
                 // so the host performs a 1-to-1 stopped-machine move between epochs.
-                sys_nanosleep_ns(500_000);
+                sys_nanosleep_ns(5_000_000);
             }
             epoch += 1;
         }

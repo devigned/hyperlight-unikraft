@@ -59,7 +59,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   connects synchronously over per-vCPU `G2H` lanes without pinning vCPU 0
   callers (with initial datagram `POLLOUT` and optimistic non-blocking
   `recvfrom`), coalesce cross-CPU TLB shootdowns on process teardown, and spin
-  briefly (`4 us`) before `ParkVcpu` while peer vCPUs are active.
+  briefly (`8 us`) before `ParkVcpu` while peer vCPUs are active.
 - Multi-vCPU guest scaling and large-page Stage-1 support: Unikraft now maps
   aligned read-only `ramfs` slices with `2 MiB` Stage-1 leaves and
   break-before-make splits on sub-page `mprotect`/`munmap`/`MADV_DONTNEED`,
@@ -96,6 +96,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   `MADV_HUGEPAGE`, `MAP_SHARED`, and `>= 4 MiB` anonymous VMAs and yields
   contended spinlocks via KVM `MSR_KVM_STEAL_TIME` + `KVM_HC_SCHED_YIELD` and
   MSHV `HvCallNotifyLongSpinWait` (`4,096`-spin threshold).
+- Shared-PT x86-64 TLB unmap quarantine, direct idle-CPU wake placement, `O(1)`
+  `ramfs` dentry hashing, and unpopulated-scratch `PausedMachine` capture:
+  Unikraft quarantines sole-owner and exiting x86-64 VMA unmaps (`<= 64` VMAs /
+  `32 MiB`) and flushes sole-owner `mprotect` locally, places woken unpinned
+  threads onto idle vCPUs with `8 us` pre-park polling, and indexes `ramfs`
+  directories with open-chained FNV-1a hashes and single-walk `ukcpio`
+  extraction; Hyperlight skips unpopulated scratch pages during `PausedMachine`
+  capture and memoizes `SparsePageBlob` SHA-256 digests across moves and
+  cold restores.
 
 ## [v0.22.0]
 

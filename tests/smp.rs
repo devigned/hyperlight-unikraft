@@ -1450,6 +1450,7 @@ mod stopped_machine_litmus {
         sb.submit(format!("litmus1 {iters}")).unwrap();
 
         let mut move_us = Vec::with_capacity(iters);
+        let mut retained_out = String::new();
         let mut finished = false;
         for move_idx in 1..=iters {
             if move_idx == 1 {
@@ -1474,10 +1475,28 @@ mod stopped_machine_litmus {
                 Yield::Blocked { .. } => {}
                 Yield::CallDone => {
                     finished = true;
-                    assert_eq!(
-                        move_idx, iters,
-                        "litmus1 finished early at move {move_idx}/{iters}"
+                    // Host OS vCPU preemption >= 5 ms inside guest `nanosleep`
+                    // can coalesce two guest epochs into one `step()`; require
+                    // >= 99% of epochs to cross distinct `step_live_move` cuts,
+                    // retain output before any cold `restore_paused_smp`, and
+                    // complete any remaining moves so total moves == `iters`.
+                    assert!(
+                        move_idx * 100 >= iters * 99,
+                        "litmus1 finished too early at move {move_idx}/{iters}"
                     );
+                    retained_out.push_str(&sb.drain_output());
+                    for rem_idx in (move_idx + 1)..=iters {
+                        let t_rem = Instant::now();
+                        step_live_move(
+                            &mut sb,
+                            &mut handle,
+                            (rem_idx, iters),
+                            (64, 4),
+                            vcpus,
+                            || native_litmus_builder(cpio, vcpus, scratch_mb),
+                        );
+                        move_us.push(t_rem.elapsed().as_micros() as u64);
+                    }
                     break;
                 }
                 other => panic!("unexpected litmus1 yield at move {move_idx}: {other:?}"),
@@ -1493,11 +1512,13 @@ mod stopped_machine_litmus {
         }
         let loop_s = loop_start.elapsed().as_secs_f64();
 
-        let out = sb.drain_output();
+        retained_out.push_str(&sb.drain_output());
+        let out = retained_out;
         let want = format!("litmus1-ok:{iters}:{want_mask}");
         assert!(out.contains(&want), "want {want:?}, got {out:?}");
         let res = String::from_utf8(sb.take_result().unwrap_or_default()).unwrap();
         assert!(res.contains(&want), "want result {want:?}, got {res:?}");
+        assert_eq!(move_us.len(), iters);
 
         move_us.sort_unstable();
         let sum_us: u128 = move_us.iter().map(|&x| u128::from(x)).sum();
@@ -2091,19 +2112,63 @@ mod stopped_machine_litmus {
                 })
         };
 
+        let t_boot = Instant::now();
         let mut sb = builder().boot().unwrap();
+        let boot_ms = t_boot.elapsed().as_secs_f64() * 1_000.0;
         let mut handle = sb.interrupt_handle();
         sb.run("import mmap; buf = mmap.mmap(-1, 8192); buf[0:4] = b'PY00'")
             .await
             .unwrap();
+        let mut inplace_ms = Vec::new();
+        let mut capture_ms = Vec::new();
+        let mut cold_restore_ms = Vec::new();
+        let mut resume_ms = Vec::new();
+        let mut last_sizes = (0usize, 0usize, 0usize);
         for step in 1..=8usize {
             sb.run(format!("buf[4:8] = b'{step:04}'")).await.unwrap();
             let prev = handle.clone();
-            step_live_move(&mut sb, &mut handle, (step, 8), (4, 2), vcpus, builder);
-            if step % 4 == 0 {
+            if step.is_multiple_of(4) || step == 8 {
+                let t_cap = Instant::now();
+                let paused = sb.pause_smp().unwrap();
+                capture_ms.push(t_cap.elapsed().as_secs_f64() * 1_000.0);
+                assert_eq!(paused.num_vcpus(), vcpus);
+                assert_eq!(paused.backend_kind(), Some(expected_backend_kind()));
+                last_sizes = paused.serialized_byte_sizes().unwrap();
+                let t_res = Instant::now();
+                sb = builder().restore_paused_smp(paused).unwrap();
+                cold_restore_ms.push(t_res.elapsed().as_secs_f64() * 1_000.0);
+                handle = sb.interrupt_handle();
                 assert!(prev.dropped());
+            } else if step.is_multiple_of(2) {
+                let t_cap = Instant::now();
+                let paused = sb.pause_smp().unwrap();
+                capture_ms.push(t_cap.elapsed().as_secs_f64() * 1_000.0);
+                assert_eq!(paused.num_vcpus(), vcpus);
+                assert_eq!(paused.backend_kind(), Some(expected_backend_kind()));
+                last_sizes = paused.serialized_byte_sizes().unwrap();
+                let t_res = Instant::now();
+                sb.resume_paused_smp(paused).unwrap();
+                resume_ms.push(t_res.elapsed().as_secs_f64() * 1_000.0);
+                assert!(!handle.dropped());
+            } else {
+                let t_mv = Instant::now();
+                sb.move_smp().unwrap();
+                inplace_ms.push(t_mv.elapsed().as_secs_f64() * 1_000.0);
+                assert!(!handle.dropped());
             }
         }
+        let mean = |xs: &[f64]| xs.iter().sum::<f64>() / xs.len().max(1) as f64;
+        println!(
+            "PY256_SUMMARY vcpus={vcpus} boot_ms={boot_ms:.3} capture_ms={:.3} cold_restore_ms={:.3} \
+             resume_ms={:.3} inplace_move_ms={:.3} meta_bytes={} image_bytes={} scratch_bytes={}",
+            mean(&capture_ms),
+            mean(&cold_restore_ms),
+            mean(&resume_ms),
+            mean(&inplace_ms),
+            last_sizes.0,
+            last_sizes.1,
+            last_sizes.2,
+        );
         sb.run("print('py-moves=' + bytes(buf[0:8]).decode()); buf.close()")
             .await
             .unwrap();

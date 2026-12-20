@@ -24,12 +24,12 @@ to one vCPU.
 - `smp-embedded-guest` (implies `smp`): embeds one verified SMP `elfloader` at
   build time, checked in `build.rs` against its pinned SHA-256 and byte length:
   - **Linux and Windows x86-64 (`HLUK_SMP_CPL0_ELF`):** `SMP_CPL0_ELF_SHA256`
-    (`a949bd75d6e12d20dd05d5eba88d96b1533fdc3cde22c4670aec04756e937d3f`),
-    `SMP_CPL0_ELF_SIZE` (`1,114,072` bytes).
+    (`8ab82ae822d515238367d8fc083a8f465128c5ea7deed29e325cc83eef60b745`),
+    `SMP_CPL0_ELF_SIZE` (`1,126,360` bytes).
   - **macOS Apple Silicon (`HLUK_SMP_ARM64_ELF`, or `HLUK_SMP_CPL0_ELF`):**
     `SMP_ARM64_ELF_SHA256`
-    (`7c37786b7a361282fdb10910b41c5baf5909c58830b63ba4b26810d7a9b89fa8`),
-    `SMP_ARM64_ELF_SIZE` (`1,273,176` bytes).
+    (`052cd1b3ed6b5bd372648e9a0e3f07ee65e9b51f451aefb150db9d4e8ecc4ea8`),
+    `SMP_ARM64_ELF_SIZE` (`1,286,368` bytes).
 
 ```sh
 # Linux x86-64 (KVM):
@@ -104,8 +104,12 @@ Two guest boot modes exist at `2..=8` vCPUs:
   `mprotect(PROT_WRITE)`, `madvise(MADV_DONTNEED)`, or `munmap` operations split
   a large leaf; SMP anonymous VMAs (`MADV_HUGEPAGE`, `MAP_SHARED`, and private
   anonymous mappings `>= 4 MiB`) opportunistically fault `2 MiB` frames outside
-  `pt->sync.lock` and fall back cleanly to `4 KiB` pages when fragmented.  Under
-  `vmem_lock(vas)`, `uk_vma_check_owner` refuses (`-EPERM`,
+  `pt->sync.lock` and fall back cleanly to `4 KiB` pages when fragmented; on
+  x86-64, sole-owner and exiting VMA unmaps enter a bounded TLB quarantine
+  (`<= 64` VMAs / `32 MiB`) and sole-owner `mprotect` flushes locally while
+  `ramfs` indexes directory entries via an open-chained FNV-1a hash table and
+  single-walk `ukcpio` extraction.  Under `vmem_lock(vas)`, `uk_vma_check_owner`
+  refuses (`-EPERM`,
   or `-ENOMEM` on `mremap` grow) any user `munmap`, anonymous or file-backed
   `MAP_FIXED`, `mprotect`, `mremap` shrink, or `madvise` overlapping another
   process's VMA.
@@ -130,9 +134,10 @@ Two guest boot modes exist at `2..=8` vCPUs:
   capture, or `Snapshot` restore.
   APs `1..vcpus` run on a persistent worker pool, and untimed-parked APs with
   empty run queues and no pending wake remain dormant across host `Step` epochs
-  without thread switches or VM entries; Unikraft places new unpinned threads on
-  the least-loaded vCPU and steals runnable off-stack unpinned work across idle
-  peers while pinning BSP-only transport paths (`UK_THREADF_PINNED`).
+  without thread switches or VM entries; Unikraft places new and woken unpinned
+  threads on idle vCPUs, polls `8 us` pre-park, and steals runnable off-stack
+  unpinned work across idle peers while pinning BSP-only transport paths
+  (`UK_THREADF_PINNED`).
   Cross-vCPU wakes and reschedules coalesce under per-target masks (`SendIpi` +
   `KVM_SIGNAL_MSI` on KVM, `MSHV_REQUEST_INTERRUPT` on MSHV, or
   `WHvRequestInterrupt` on WHP; host-routed software SGI mailbox +
@@ -196,7 +201,8 @@ On supported backends, `PausedMachine` is a linear, single-use token (`!Clone`):
   the source VM (releasing HVF's per-process `MAX_CPUS` reservation immediately
   even while the revoked `AppSandbox` remains in scope), returning one
   `PausedMachine` (`application/vnd.hyperlight.paused-machine.config.v1+json`,
-  format version 3) carrying 4 KiB-sparse guest memory (`SparsePageBlob`),
+  format version 3) carrying 4 KiB-sparse guest memory (`SparsePageBlob`,
+  skipping unpopulated host scratch pages and memoizing blob SHA-256 digests),
   backend-tagged architectural and interrupt-controller state (`KvmX86_64`
   split-irqchip + `MSR_KVM_STEAL_TIME`, `MshvX86_64` VP/LAPIC/Xsave/time-ref, or
   `HvfAarch64` EL1/VFP/CNTV/SGI), frozen host continuations, pending wake masks,
